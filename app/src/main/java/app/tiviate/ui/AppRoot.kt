@@ -100,14 +100,22 @@ fun AppRoot() {
     }
 
     LaunchedEffect(Unit) {
+        graph.streamForgeSync.onColdStart(graph.appScope)
         val opening = graph.openChannel.value != null // started from a channel on the TV home screen
         val playlists = graph.db.playlists().all()
+        val sfPaired = graph.streamForgeStore.current().isPaired
         if (playlists.isEmpty()) {
-            nav.replaceAll(Screen.Welcome)
+            nav.replaceAll(if (sfPaired) Screen.NoActivePlaylists else Screen.Welcome)
+            return@LaunchedEffect
+        }
+        if (sfPaired && playlists.none { it.enabled }) {
+            nav.replaceAll(Screen.NoActivePlaylists)
             return@LaunchedEffect
         }
         val settings = graph.settings.settings.first()
-        val active = playlists.firstOrNull { it.id == settings.activePlaylistId } ?: playlists.first()
+        val active = playlists.firstOrNull { it.id == settings.activePlaylistId && it.enabled }
+            ?: playlists.firstOrNull { it.enabled }
+            ?: playlists.first()
         if (settings.activePlaylistId != active.id) graph.settings.update { it.copy(activePlaylistId = active.id) }
         nav.replaceAll(Screen.Player)
         // TV: start on the guide (Back goes fullscreen). Phones open on their Live screen (video and list).
@@ -126,6 +134,25 @@ fun AppRoot() {
         if (graph.playlists.needsStartSync(settings.playlistUpdate, settings.updateOnStart)) {
             // A playlist that never loaded goes now; a routine refresh waits until the viewer has settled in.
             SyncScheduler.syncNow(context, atStart = true, delaySec = if (playlists.any { it.lastSyncAt == null }) 0 else 45)
+        }
+    }
+
+    // Keep PlayerController's StreamForge playlist metadata cache fresh and react to StreamForge revocation.
+    LaunchedEffect(Unit) {
+        graph.playlists.playlists.collect { list ->
+            list.forEach { graph.player.cachePlaylistMeta(it) }
+            val sfPaired = graph.streamForgeStore.current().isPaired
+            if (sfPaired && list.none { it.enabled } && nav.current == Screen.Player) {
+                nav.replaceAll(Screen.NoActivePlaylists)
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        graph.streamForgeSync.unpairedEvents.collect {
+            withContext(Dispatchers.Main.immediate) {
+                graph.player.stop()
+                nav.replaceAll(Screen.StreamForgePairing)
+            }
         }
     }
 
@@ -185,7 +212,11 @@ fun AppRoot() {
         s.activePlaylistId?.let { graph.channels.warmSportsAndRadar(it, s.showSports, s.showRadar) }
     }
     LaunchedEffect(Unit) {
-        graph.longBack.collect { if (nav.current != Screen.Player && nav.current !is Screen.Welcome && nav.current !is Screen.AddPlaylist) nav.replaceAll(Screen.Player) }
+        graph.longBack.collect {
+            if (nav.current != Screen.Player && nav.current !is Screen.Welcome && nav.current !is Screen.AddPlaylist &&
+                nav.current != Screen.StreamForgePairing && nav.current != Screen.NoActivePlaylists
+            ) nav.replaceAll(Screen.Player)
+        }
     }
     LaunchedEffect(Unit) {
         graph.openScreen.collect { screen ->
@@ -245,6 +276,7 @@ fun AppRoot() {
                 app.tiviate.ui.player.MediaButtonsSession(channelName = mediaChannel?.name, onNext = { playerVm.zap(forward = true) }, onPrevious = { playerVm.zap(forward = false) }, onPlayPause = { playerVm.togglePause() })
             }
             val pinRequest by graph.player.pinRequest.collectAsState()
+            val sfPin by graph.streamForgeSync.pinChallenge.collectAsState()
             val unlocked by graph.player.unlocked.collectAsState()
             // "Stay unlocked: Ask every time": back on the live screens, the PIN is needed again (Settings' own screens keep it).
             LaunchedEffect(nav.current) {
@@ -298,7 +330,7 @@ fun AppRoot() {
                 }
                 graph.settings.update { it.copy(seenVersionCode = current) }
             }
-            val dialogOpen = app.tiviate.ui.components.UpdatePrompt.release != null || pinRequest != null || settingsLocked || reminderDue != null || askProfile || crashOffer || restoreUri != null || restoreJson != null ||
+            val dialogOpen = app.tiviate.ui.components.UpdatePrompt.release != null || pinRequest != null || sfPin != null || settingsLocked || reminderDue != null || askProfile || crashOffer || restoreUri != null || restoreJson != null ||
                 whatsNew.isNotEmpty()
             // The dialog kept the focus away from the screen; when it closes, hand the focus back
             // (otherwise nothing is focused and the first key press is lost).
@@ -353,6 +385,8 @@ fun AppRoot() {
             when (val screen = nav.current) {
                 Screen.Loading -> Unit
                 Screen.Welcome -> WelcomeScreen()
+                Screen.StreamForgePairing -> app.tiviate.ui.streamforge.StreamForgePairingScreen()
+                Screen.NoActivePlaylists -> app.tiviate.ui.streamforge.NoActivePlaylistsScreen()
                 is Screen.AddPlaylist -> AddPlaylistScreen(screen.type, screen.editId)
                 is Screen.Syncing -> SyncingScreen(screen.playlistId, screen.isEdit)
                 Screen.Player -> if (phoneLayout && portrait && !app.tiviate.ui.phone.Rotation.uprightFullscreen.value) app.tiviate.ui.phone.PhoneHome() else PlayerScreen()
@@ -387,6 +421,7 @@ fun AppRoot() {
             val from by graph.player.playingFrom.collectAsState()
             var told by remember { mutableStateOf<Long?>(null) }
             var toast by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(Unit) { graph.streamForgeSync.notices.collect { toast = it } }
             LaunchedEffect(from?.channel?.id, playing.isPlaying) {
                 val copy = from
                 if (copy == null) told = null
@@ -439,6 +474,9 @@ fun AppRoot() {
                     onPin = { pin -> unlock(pin).also { ok -> if (ok) { val retry = pinRequest; graph.player.pinRequest.value = null; retry?.invoke() } } },
                     onCancel = { graph.player.pinRequest.value = null },
                 )
+                sfPin != null -> sfPin?.let { challenge ->
+                    app.tiviate.ui.streamforge.StreamForgePinDialog(challenge) { graph.streamForgeSync.pinChallenge.value = null }
+                }
                 askProfile -> app.tiviate.ui.profiles.ProfilePicker(onDone = { graph.askProfile.value = false })
                 crashOffer -> {
                 // Back on TV is the owner's: here it is "Not now" (it went to the screen behind, the dialog stayed).

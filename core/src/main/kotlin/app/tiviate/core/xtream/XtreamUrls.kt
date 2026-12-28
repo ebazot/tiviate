@@ -18,6 +18,18 @@ object XtreamUrls {
         return if (action == null) base else "$base&action=${enc(action)}"
     }
 
+    fun streamBackups(c: XtreamCredentials, streamId: String): String =
+        "${api(c, "get_stream_backups")}&stream_id=${enc(streamId)}"
+
+    fun streamBackupsBatch(c: XtreamCredentials, streamIds: List<String>): String =
+        "${api(c, "get_stream_backups")}&stream_ids=${enc(streamIds.joinToString(","))}"
+
+    fun shortEpg(c: XtreamCredentials, streamId: String, limit: Int = 6): String =
+        "${api(c, "get_short_epg")}&stream_id=${enc(streamId)}&limit=$limit"
+
+    fun simpleDataTable(c: XtreamCredentials, streamId: String): String =
+        "${api(c, "get_simple_data_table")}&stream_id=${enc(streamId)}"
+
     fun live(c: XtreamCredentials, streamId: Long, ext: String = "ts"): String =
         "${c.server}/live/${segment(c.username)}/${segment(c.password)}/$streamId.$ext"
 

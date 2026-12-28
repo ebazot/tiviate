@@ -51,6 +51,7 @@ fun ZapBanner(
     /** The seek bar, drawn right above the channel info inside the fade: above the whole banner it floated over the
      *  fade's empty top, mid-screen on a phone held sideways (owner, 3 Dec). */
     above: @Composable () -> Unit = {},
+    backupVisibility: String? = null,
 ) {
     LaunchedEffect(channel.epgRef) { channel.epgRef?.let(requestInfo) }
     val now = rememberNow()
@@ -64,14 +65,24 @@ fun ZapBanner(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             above()
-            ChannelInfo(channel, info, playback, showNumber, now, source, catchup, number)
+            ChannelInfo(channel, info, playback, showNumber, now, source, catchup, number, backupVisibility)
         }
     }
 }
 
 /** Logo, number and name, stream badges, programme on now with progress, next programme and the clock. */
 @Composable
-fun ChannelInfo(channel: ChannelEntity, info: NowNext?, playback: PlaybackState, showNumber: Boolean, now: Long, source: String? = null, catchup: app.tiviate.player.PlayerController.CatchupPlay? = null, number: Int? = null) {
+fun ChannelInfo(
+    channel: ChannelEntity,
+    info: NowNext?,
+    playback: PlaybackState,
+    showNumber: Boolean,
+    now: Long,
+    source: String? = null,
+    catchup: app.tiviate.player.PlayerController.CatchupPlay? = null,
+    number: Int? = null,
+    backupVisibility: String? = null,
+) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
         ChannelLogo(channel, 88.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -82,10 +93,21 @@ fun ChannelInfo(channel: ChannelEntity, info: NowNext?, playback: PlaybackState,
                 Text(channel.name, style = TextStyle(color = Tokens.Text, fontSize = Tokens.TitleSize, fontWeight = FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (app.tiviate.ui.theme.ThemeState.showStreamBadges) Badges(playback)
             }
+            playback.activeStream?.takeIf { !backupVisibility.equals("HIDDEN", ignoreCase = true) }?.let { active ->
+                ActiveStreamOsdPill(active)
+            }
             val current = info?.now
             if (catchup != null) {
                 // GitHub #229: from the archive, the programme being watched, not the one on air now (nor what's next).
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "ARCHIVE",
+                        modifier = Modifier
+                            .background(Tokens.Cyan, Tokens.SmallShape)
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                            .testTag("osd_archive_badge"),
+                        style = TextStyle(color = Tokens.Background, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold),
+                    )
                     Text("${formatTime(catchup.startMs)} – ${formatTime(catchup.stopMs)}", style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.BodySize))
                     Text(catchup.title ?: t("Catch-up"), style = TextStyle(color = Tokens.Text, fontSize = Tokens.BodySize, fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -108,6 +130,36 @@ fun ChannelInfo(channel: ChannelEntity, info: NowNext?, playback: PlaybackState,
             }
         }
         Clock(TextStyle(color = Tokens.Text, fontSize = Tokens.HeadingSize, fontWeight = FontWeight.Medium))
+    }
+}
+
+@Composable
+private fun ActiveStreamOsdPill(active: app.tiviate.core.streamforge.ActiveStreamInfo) {
+    val label = app.tiviate.core.streamforge.ActiveStreamParser.formatOsdBadge(active)
+    val bg = if (active.isBackup) Tokens.Cyan.copy(alpha = 0.22f) else Tokens.Raised
+    val fg = if (active.isBackup) Tokens.Cyan else Tokens.TextSecondary
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .background(bg, Tokens.SmallShape)
+                .padding(horizontal = 8.dp, vertical = 2.dp)
+                .testTag("active_stream_pill"),
+            style = TextStyle(color = fg, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.SemiBold),
+        )
+        if (active.isAutomaticFailover) {
+            Text(
+                t("Failover"),
+                maxLines = 1,
+                modifier = Modifier
+                    .background(Tokens.Danger.copy(alpha = 0.25f), Tokens.SmallShape)
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                    .testTag("active_stream_failover_pill"),
+                style = TextStyle(color = Tokens.Danger, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold),
+            )
+        }
     }
 }
 

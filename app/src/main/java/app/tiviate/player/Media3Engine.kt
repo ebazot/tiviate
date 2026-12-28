@@ -176,6 +176,17 @@ class Media3Engine(
     /** The stream failed for good; true = the caller takes over and calls [showIssue] if nothing else plays. */
     var onGiveUp: ((PlaybackIssue, String?) -> Boolean)? = null
 
+    /** StreamForge runtime active-stream info decoded from X-Stream-* headers or #EXT-X-ACTIVE-STREAM. */
+    var onActiveStream: ((app.tiviate.core.streamforge.ActiveStreamInfo) -> Unit)? = null
+
+    /** HTTP 401/403 observed while opening a stream (used for StreamForge token-rotation self-healing). */
+    var onAuthError: ((Int, String) -> Unit)? = null
+
+    /** Updates the OSD active-stream state directly (e.g. optimistic selection before headers arrive). */
+    fun setActiveStreamInfo(info: app.tiviate.core.streamforge.ActiveStreamInfo?) {
+        _state.update { it.copy(activeStream = info) }
+    }
+
     /** The caller is finding another link: the spinner stays although the player is idle. */
     private var handingOver = false
 
@@ -676,8 +687,22 @@ class Media3Engine(
         reconnector.onStarted()
         frozenPicture.reset()
         outOfOrder.reset()
-        // A player-side client: same pool as the app's, plus the catch-up end tag (see SealCatchupInterceptor).
-        val network = OkHttpDataSource.Factory(http.newBuilder().addInterceptor(SealCatchupInterceptor()).addInterceptor(ManifestTokenInterceptor()).build())
+        // A player-side client: same pool as the app's, plus catch-up end tag, manifest token, and StreamForge active-stream headers/HLS tags.
+        val sfMeta = StreamForgeMetaInterceptor(
+            onActiveStream = { info ->
+                _state.update { it.copy(activeStream = info) }
+                onActiveStream?.invoke(info)
+            },
+            onAuthError = { code, url -> onAuthError?.invoke(code, url) },
+        )
+        val network = OkHttpDataSource.Factory(
+            http.newBuilder()
+                .addNetworkInterceptor(sfMeta.headerInterceptor)
+                .addInterceptor(sfMeta.manifestInterceptor)
+                .addInterceptor(SealCatchupInterceptor())
+                .addInterceptor(ManifestTokenInterceptor())
+                .build(),
+        )
             .setUserAgent(r.userAgent)
             .setDefaultRequestProperties(r.headers)
         // Links go over the network; recordings (file://) and picked files (content://) are read locally, recordings on the

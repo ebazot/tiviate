@@ -251,6 +251,11 @@ class TiviateActivity : ComponentActivity() {
         super.onStart()
         // Settings → Sync: the other devices' changes come in when the app opens.
         graph.deviceSync.auto()
+        // StreamForge zero-touch auto-updates: foreground sync (debounced >= 60s) + active periodic loop.
+        graph.streamForgeSync.startPeriodicLoop(graph.appScope)
+        if (wasHidden) {
+            graph.streamForgeSync.onForeground(lifecycleScope)
+        }
         // Back from the TV's sleep or home screen: an old guide updates as it does when Tiviate starts (Reddit, n8th8n:
         // sync ran on wake, the guide check only at the first start). The first start is AppRoot's.
         if (wasHidden) lifecycleScope.launch {
@@ -269,7 +274,11 @@ class TiviateActivity : ComponentActivity() {
         // Free the provider connection (many accounts allow only one) whenever the app leaves the screen,
         // unless "Keep playing in the background" goes on with it.
         if (!isChangingConfigurations && !playingInBackground) graph.player.onAppHidden()
-        if (!isChangingConfigurations) graph.deviceSync.auto()
+        if (!isChangingConfigurations) {
+            graph.deviceSync.auto()
+            graph.streamForgeSync.stopPeriodicLoop()
+            graph.streamForgeStore.clearSessionUnlocks()
+        }
         // A new app icon picked in Settings: switched once Tiviate itself leaves the screen (see AppIcons). Not while a
         // file picker, an external player or the installer runs in Tiviate's task: switching closes the task with them.
         // The pending check first: it is a local read, while asking the system about the task can wait on it.

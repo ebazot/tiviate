@@ -8,7 +8,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /** STALKER: a Stalker (Ministra) portal, as MAG set-top boxes use; its address is [PlaylistEntity.url], its MAC [PlaylistEntity.xtreamUser]. */
-enum class PlaylistType { M3U_URL, M3U_FILE, XTREAM, STALKER }
+enum class PlaylistType { M3U_URL, M3U_FILE, XTREAM, STALKER, STREAMFORGE }
 
 enum class EpgOrigin { AUTO, MANUAL }
 
@@ -44,6 +44,24 @@ data class PlaylistEntity(
     val serverTimezone: String? = null,
     /** Xtream: the provider's other addresses ("b.tv:8080, c.tv"), tried when the server doesn't answer. */
     val xtreamBackupServers: String? = null,
+    /** StreamForge stable playlist ID (`playlist.id` from `/api/v1/devices/me`) used as durable local key across token rotations. */
+    val streamForgeId: String? = null,
+    /** Current StreamForge playlist token (updated in place on token rotation without losing local playlist state). */
+    val streamForgeToken: String? = null,
+    /** StreamForge output mode: "PROXY" or "DIRECT". */
+    val streamForgeOutputMode: String? = null,
+    /** StreamForge backup visibility: "FULL", "STREAM_ONLY", or "HIDDEN". */
+    val streamForgeBackupVisibility: String? = null,
+    /** StreamForge parental PIN gate flag (`pinProtected`). */
+    @ColumnInfo(defaultValue = "0") val streamForgePinProtected: Boolean = false,
+    /** Whether StreamForge marks this playlist as `isPrimary`. */
+    @ColumnInfo(defaultValue = "0") val streamForgePrimary: Boolean = false,
+    /** Optional windowed JSON EPG guide URL (`/api/v1/tv/epg-guide?token=...`). */
+    val streamForgeGuideUrl: String? = null,
+    /** Last HTTP `ETag` returned by `/get.php` for conditional `If-None-Match` refreshes. */
+    val playlistEtag: String? = null,
+    /** StreamForge Xtream `server_info.extensions.stream_backups.version` (>= 1 when supported). */
+    @ColumnInfo(defaultValue = "0") val xtreamStreamBackupsVersion: Int = 0,
 )
 
 /** Playlists with the same Xtream login share one provider account (one connection limit). */
@@ -106,10 +124,24 @@ data class ChannelEntity(
     val qualityFamily: String? = null,
     /** Its place among those copies (higher = better quality). */
     @ColumnInfo(defaultValue = "0") val qualityRank: Int = 0,
+    /** StreamForge channel ID (`#EXT-X-STREAM-META` ID or `/live/{token}/{channelId}.{ext}`). */
+    val streamForgeChannelId: String? = null,
+    /** Serialized [app.tiviate.core.streamforge.StreamMeta] JSON from `#EXT-X-STREAM-META`. */
+    val streamMetaJson: String? = null,
+    /** Serialized ordered [app.tiviate.core.streamforge.BackupStream] list JSON from `#EXT-X-BACKUP-STREAM`. */
+    val backupsJson: String? = null,
+    /** Number of backups available (from `#EXT-X-BACKUP-STREAM` or Xtream `backup_count`). */
+    @ColumnInfo(defaultValue = "0") val backupCount: Int = 0,
 ) {
     /** What every request for this channel's stream sends, besides its User-Agent. */
     fun requestHeaders(): Map<String, String> =
         app.tiviate.core.m3u.StoredHeaders.decode(headers) + listOfNotNull(referrer?.let { "Referer" to it })
+
+    fun parsedStreamMeta(): app.tiviate.core.streamforge.StreamMeta? =
+        app.tiviate.core.streamforge.StreamForgeJson.decodeStreamMeta(streamMetaJson)
+
+    fun parsedBackups(): List<app.tiviate.core.streamforge.BackupStream> =
+        app.tiviate.core.streamforge.StreamForgeJson.decodeBackups(backupsJson)
 }
 
 /** unicode61: Cyrillic, Greek and accented names match whatever the case typed (GitHub #32). */
@@ -171,6 +203,8 @@ data class EpgSourceEntity(
     val lastError: String? = null,
     /** Programmes are visible only for this generation; a refresh writes generation+1 then swaps. */
     val activeGeneration: Int = 0,
+    /** Last HTTP `ETag` returned by XMLTV endpoint for conditional `If-None-Match` refreshes. */
+    val etag: String? = null,
 )
 
 @Entity(tableName = "epg_channel", primaryKeys = ["sourceId", "xmltvId"])

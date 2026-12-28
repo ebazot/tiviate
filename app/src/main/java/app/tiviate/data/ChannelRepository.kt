@@ -1,6 +1,7 @@
 package app.tiviate.data
 
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -122,6 +123,9 @@ class ChannelRepository(
     private val favoritesSort: Flow<ChannelSort> = flowOf(ChannelSort.MANUAL),
     /** "Show a channel's quality copies as one" (GitHub #202): the quality to play first as a rank, 0 = off. */
     private val qualityFirst: Flow<Int> = flowOf(0),
+    /** Optional StreamForge server favorite sync callback; returning false reverts the optimistic local toggle. */
+    private val onFavoriteSync: (suspend (ChannelEntity, Boolean) -> Boolean)? = null,
+    private val syncScope: kotlinx.coroutines.CoroutineScope? = null,
 ) {
 
     private suspend fun sort() = sortSetting.first()
@@ -447,7 +451,26 @@ class ChannelRepository(
     suspend fun byNumber(playlistId: Long, number: Int) = db.channels().byNumber(playlistId, number)
 
     fun favoriteKeys(playlistId: Long): Flow<Set<String>> = db.favorites().observeKeys(playlistId).map { it.toSet() }
-    suspend fun toggleFavorite(playlistId: Long, key: String): Boolean = db.favorites().toggle(playlistId, key, clock())
+    suspend fun toggleFavorite(playlistId: Long, key: String): Boolean {
+        val added = db.favorites().toggle(playlistId, key, clock())
+        var effective = added
+        val sync = onFavoriteSync
+        if (sync != null) {
+            val ch = db.channels().byKey(playlistId, key)
+            if (ch != null) {
+                val runSync: suspend () -> Boolean = {
+                    val ok = runCatching { sync(ch, added) }.getOrDefault(false)
+                    if (!ok) {
+                        // Revert optimistic local toggle if StreamForge rejected or failed to persist it.
+                        if (added) db.favorites().delete(playlistId, key) else db.favorites().insert(app.tiviate.data.db.FavoriteEntity(playlistId, key, clock()))
+                    }
+                    if (ok) added else !added
+                }
+                if (syncScope != null) syncScope.launch { runSync() } else effective = runSync()
+            }
+        }
+        return effective
+    }
     suspend fun recordWatch(playlistId: Long, key: String, watchedSec: Int, keep: Int = 50) = db.history().record(playlistId, key, clock(), watchedSec, keep)
     suspend fun lastWatched(playlistId: Long) = db.history().lastWatched(playlistId)
 

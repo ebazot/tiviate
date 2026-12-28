@@ -24,8 +24,18 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlist WHERE id = :id") suspend fun get(id: Long): PlaylistEntity?
 
     /** Marks a finished sync without rewriting the rest of the row (the viewer may have edited it meanwhile). */
-    @Query("UPDATE playlist SET lastSyncAt = :stamp, lastError = NULL, detectedEpgUrl = COALESCE(:epgUrl, detectedEpgUrl) WHERE id = :id")
-    suspend fun markSynced(id: Long, stamp: Long, epgUrl: String?)
+    @Query("UPDATE playlist SET lastSyncAt = :stamp, lastError = NULL, detectedEpgUrl = COALESCE(:epgUrl, detectedEpgUrl), playlistEtag = COALESCE(:etag, playlistEtag) WHERE id = :id")
+    suspend fun markSynced(id: Long, stamp: Long, epgUrl: String?, etag: String? = null)
+
+    /** Marks a conditional 304 Not Modified sync without touching channels or ETag. */
+    @Query("UPDATE playlist SET lastSyncAt = :stamp, lastError = NULL WHERE id = :id")
+    suspend fun markNotModified(id: Long, stamp: Long)
+
+    @Query("UPDATE playlist SET playlistEtag = :etag WHERE id = :id")
+    suspend fun setPlaylistEtag(id: Long, etag: String?)
+
+    @Query("UPDATE playlist SET xtreamStreamBackupsVersion = :version WHERE id = :id")
+    suspend fun setXtreamStreamBackupsVersion(id: Long, version: Int)
 
     @Query("UPDATE playlist SET serverTimezone = :zone WHERE id = :id")
     suspend fun setServerTimezone(id: Long, zone: String)
@@ -37,6 +47,9 @@ interface PlaylistDao {
     @Query("UPDATE playlist SET sortIndex = :index WHERE id = :id") suspend fun setSortIndex(id: Long, index: Int)
     @Query("SELECT * FROM playlist ORDER BY sortIndex, id") fun observeAll(): Flow<List<PlaylistEntity>>
     @Query("SELECT * FROM playlist ORDER BY sortIndex, id") suspend fun all(): List<PlaylistEntity>
+    @Query("SELECT * FROM playlist WHERE streamForgeId = :streamForgeId LIMIT 1") suspend fun byStreamForgeId(streamForgeId: String): PlaylistEntity?
+    @Query("SELECT * FROM playlist WHERE streamForgeId IS NOT NULL ORDER BY sortIndex, id") suspend fun streamForgeAll(): List<PlaylistEntity>
+    @Query("SELECT * FROM playlist WHERE streamForgeId IS NOT NULL ORDER BY sortIndex, id") fun observeStreamForge(): Flow<List<PlaylistEntity>>
 }
 
 @Dao
@@ -104,6 +117,14 @@ interface ChannelDao {
     @Query("DELETE FROM channel WHERE playlistId = :playlistId") suspend fun deleteAll(playlistId: Long)
 
     @Query("SELECT COUNT(*) FROM channel WHERE playlistId = :playlistId") suspend fun count(playlistId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM channel") suspend fun countAll(): Int
+
+    @Query("SELECT * FROM channel WHERE playlistId = :playlistId AND streamForgeChannelId = :sfChannelId LIMIT 1")
+    suspend fun byStreamForgeChannelId(playlistId: Long, sfChannelId: String): ChannelEntity?
+
+    @Query("UPDATE channel SET streamUrl = :streamUrl, backupsJson = :backupsJson WHERE id = :id")
+    fun updateStreamUrlsBlocking(id: Long, streamUrl: String, backupsJson: String?)
 
     /** Shown channels the guide could not be matched to ("Channels without a guide"). */
     // One transaction, as listRaw: a long list is read in several cursor windows, and a playlist update removing rows in
@@ -534,6 +555,14 @@ interface EpgDao {
     @RawQuery suspend fun programmesRaw(query: SupportSQLiteQuery): List<ProgrammeEntity>
 
     @Query("SELECT COUNT(*) FROM programme WHERE sourceId = :sourceId") suspend fun countProgrammes(sourceId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM programme") suspend fun countAllProgrammes(): Int
+
+    @Query("UPDATE epg_source SET etag = :etag, lastSyncAt = :lastSyncAt, lastError = NULL WHERE id = :sourceId")
+    suspend fun markSyncedWithEtag(sourceId: Long, etag: String?, lastSyncAt: Long)
+
+    @Query("UPDATE epg_source SET lastSyncAt = :lastSyncAt, lastError = NULL WHERE id = :sourceId")
+    suspend fun markNotModified(sourceId: Long, lastSyncAt: Long)
 
     @Query("UPDATE programme SET startMs = startMs + :deltaMs, stopMs = stopMs + :deltaMs WHERE epgRef = :epgRef")
     suspend fun shiftProgrammesOf(epgRef: String, deltaMs: Long)

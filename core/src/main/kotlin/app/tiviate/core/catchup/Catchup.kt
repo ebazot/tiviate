@@ -38,7 +38,7 @@ object Catchup {
 
     /** Whether the channel's playlist entry describes an archive Tiviate can play. */
     fun supported(type: String?, source: String?): Boolean =
-        type?.trim()?.lowercase() in setOf("xc", "shift", "flussonic", "flussonic-hls", "flussonic-ts", "fs", "auto", STALKER) || !source.isNullOrBlank()
+        type?.trim()?.lowercase() in setOf("xc", "shift", "flussonic", "flussonic-hls", "flussonic-ts", "fs", "auto", STALKER, STREAMFORGE) || !source.isNullOrBlank()
 
     /**
      * The archive links for the programme from [startMs] to [endMs], best first (empty when the channel has
@@ -56,6 +56,7 @@ object Catchup {
         return when (val kind = type?.trim()?.lowercase()) {
             "xc" -> xtream(liveUrl, t, zone)
             STALKER -> listOfNotNull(stalker(liveUrl, t))
+            STREAMFORGE -> streamForge(liveUrl, startMs, minOf(endMs, nowMs), nowMs)
             // A whole archive link (often another host, GitHub #31) is what the provider means; the live link's form comes next.
             "shift" -> listOfNotNull(source?.takeIf { it.contains("://") }?.let { expand(it, t, local) }, shift(liveUrl, t))
             "auto" -> auto(liveUrl, t, zone, local)
@@ -68,6 +69,31 @@ object Catchup {
 
     /** A Stalker portal channel's archive (GitHub #111): the portal makes the link at play time from the channel and start. */
     const val STALKER = "stalker"
+
+    /** A StreamForge channel's archive: dedicated timeshift endpoint first (with server-side failover), then live UTC catch-up fallback. */
+    const val STREAMFORGE = "streamforge"
+
+    /**
+     * Builds StreamForge archive URLs:
+     * 1. Dedicated `/streaming/timeshift.php?token=...&stream=...&start=YYYY-MM-DD:HH-mm&duration=N` (supports server failover)
+     * 2. Live endpoint UTC catch-up `/live/{token}/{channelId}.{ext}?utc=...&lutc=...`
+     * 3. Dedicated `/streaming/timeshift.php?token=...&stream=...&utc=...&lutc=...`
+     */
+    private fun streamForge(liveUrl: String, startMs: Long, endMs: Long, nowMs: Long): List<String> {
+        val parts = app.tiviate.core.streamforge.StreamForgeUrls.parseLiveUrl(liveUrl)
+        val liveUtc = app.tiviate.core.streamforge.StreamForgeUrls.liveCatchupUrl(liveUrl, startMs, nowMs)
+        if (parts == null) return listOf(liveUtc)
+        val primaryTimeshift = when {
+            parts.token != null -> app.tiviate.core.streamforge.StreamForgeUrls.timeshiftUrl(parts.baseUrl, parts.token, parts.channelId, startMs, endMs)
+            parts.username != null && parts.password != null ->
+                app.tiviate.core.streamforge.StreamForgeUrls.xtreamTimeshiftUrl(parts.baseUrl, parts.username, parts.password, parts.channelId, startMs, endMs)
+            else -> null
+        }
+        val utcTimeshift = parts.token?.let {
+            app.tiviate.core.streamforge.StreamForgeUrls.timeshiftUtcUrl(parts.baseUrl, it, parts.channelId, startMs, nowMs)
+        }
+        return listOfNotNull(primaryTimeshift, liveUtc, utcTimeshift).distinct()
+    }
 
     /** "stalker://12/live?cmd=…&ch=…" → "stalker://12/archive?cmd=…&ch=…&start=…&end=…"; null without the portal's channel id. */
     private fun stalker(liveUrl: String, t: Times): String? {

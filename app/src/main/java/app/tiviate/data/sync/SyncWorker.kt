@@ -25,7 +25,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     override suspend fun doWork(): Result {
         val graph = (applicationContext as TiviateApp).graph
         val settings = graph.settings.settings.first()
-        graph.playlists.scheduledUpdate(settings.playlistUpdate, inputData.getBoolean(KEY_AT_START, false), settings.updateOnStart)
+        val atStart = inputData.getBoolean(KEY_AT_START, false)
+        runCatching {
+            graph.streamForgeSync.syncDevice(force = atStart, reason = if (atStart) "cold_start" else "worker")
+            graph.streamForgeSync.syncDuePlaylistsAndEpg(atStart = atStart)
+        }
+        graph.playlists.scheduledUpdate(settings.playlistUpdate, atStart, settings.updateOnStart)
         // Record series: the fresh guide's airings are booked here too. They were booked only while Tiviate was open,
         // two days ahead, so on a TV left alone for longer a series stopped recording.
         try {

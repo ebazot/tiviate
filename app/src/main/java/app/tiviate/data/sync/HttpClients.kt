@@ -118,7 +118,13 @@ class SessionCookies : okhttp3.CookieJar {
 }
 
 /** A sync failure with a message suitable to show the user. */
-class SyncException(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class SyncException(message: String, cause: Throwable? = null, val httpCode: Int? = null) : IOException(message, cause)
+
+/** Result of a conditional GET (`If-None-Match`). */
+internal sealed interface ConditionalResponse {
+    data object NotModified : ConditionalResponse
+    data class Modified(val response: Response, val etag: String?) : ConditionalResponse
+}
 
 /** Executes a GET and returns the open response; throws [SyncException] for non-2xx statuses. */
 internal fun OkHttpClient.getOrThrow(url: String, userAgent: String?, what: String): Response {
@@ -129,8 +135,41 @@ internal fun OkHttpClient.getOrThrow(url: String, userAgent: String?, what: Stri
         throw SyncException("$what download failed: ${e.message ?: e.javaClass.simpleName}", e)
     }
     if (!response.isSuccessful) {
+        val code = response.code
         response.close()
-        throw SyncException("$what download failed: HTTP ${response.code}")
+        throw SyncException("$what download failed: HTTP $code", httpCode = code)
     }
     return response
+}
+
+/**
+ * Executes a conditional GET with optional `If-None-Match`.
+ * Returns [ConditionalResponse.NotModified] on HTTP 304 without allocating a body stream, or
+ * [ConditionalResponse.Modified] with the open [Response] and its `ETag` header on 2xx.
+ */
+internal fun OkHttpClient.getConditionalOrThrow(
+    url: String,
+    userAgent: String?,
+    etag: String?,
+    what: String,
+): ConditionalResponse {
+    val request = Request.Builder().url(url).apply {
+        if (!userAgent.isNullOrBlank()) header("User-Agent", userAgent)
+        if (!etag.isNullOrBlank()) header("If-None-Match", etag)
+    }.build()
+    val response = try {
+        newCall(request).execute()
+    } catch (e: IOException) {
+        throw SyncException("$what download failed: ${e.message ?: e.javaClass.simpleName}", e)
+    }
+    if (response.code == 304) {
+        response.close()
+        return ConditionalResponse.NotModified
+    }
+    if (!response.isSuccessful) {
+        val code = response.code
+        response.close()
+        throw SyncException("$what download failed: HTTP $code", httpCode = code)
+    }
+    return ConditionalResponse.Modified(response, response.header("ETag")?.trim()?.ifEmpty { null })
 }

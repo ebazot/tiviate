@@ -51,6 +51,8 @@ data class PlaybackState(
     val retrying: Int = 0,
     /** Short status shown under the spinner while recovering (e.g. provider busy). */
     val notice: String? = null,
+    /** Runtime StreamForge active-stream info decoded from X-Stream-* headers or #EXT-X-ACTIVE-STREAM. */
+    val activeStream: app.tiviate.core.streamforge.ActiveStreamInfo? = null,
 )
 
 /** Where playback is in a stream that can be moved through (films, or live with a rewind window). */

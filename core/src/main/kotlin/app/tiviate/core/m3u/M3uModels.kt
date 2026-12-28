@@ -1,7 +1,14 @@
 package app.tiviate.core.m3u
 
+import app.tiviate.core.streamforge.BackupStream
+import app.tiviate.core.streamforge.StreamMeta
+
 /** Attributes from the `#EXTM3U` header line, e.g. `url-tvg` EPG locations. */
-data class M3uHeader(val epgUrls: List<String>, val attrs: Map<String, String>)
+data class M3uHeader(
+    val epgUrls: List<String>,
+    val attrs: Map<String, String>,
+    val backupSpecVersion: Int? = null,
+)
 
 /** One playable playlist entry. Blank attribute values are normalised to null. */
 data class M3uEntry(
@@ -25,6 +32,12 @@ data class M3uEntry(
     val manifestType: String? = null,
     /** Other request headers (a cookie…) from `#EXTHTTP:{…}` or a Kodi-style `link|Name=value&…`. */
     val headers: Map<String, String> = emptyMap(),
+    /** StreamForge primary channel ID from `#EXT-X-STREAM-META` ID or `/live/{token}/{channelId}.{ext}`. */
+    val streamForgeChannelId: String? = null,
+    /** StreamForge primary stream metadata from `#EXT-X-STREAM-META`. */
+    val streamMeta: StreamMeta? = null,
+    /** StreamForge ordered backups from `#EXT-X-BACKUP-STREAM`, sorted by priority ascending. */
+    val backups: List<BackupStream> = emptyList(),
 )
 
 /** A channel's extra request headers as stored: one "Name: value" per line. */

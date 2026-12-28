@@ -189,7 +189,7 @@ fun PhoneHome() {
         var query by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
         fun closeSearch() { searching = false; query = "" }
         androidx.activity.compose.BackHandler(enabled = searching) { closeSearch() }
-        val switcher: (@Composable () -> Unit)? = if (playlists.count { it.enabled } > 1) ({ PlaylistSwitcher(playlist?.name ?: t("Playlists")) { pickingPlaylist = true } }) else null
+        val switcher: (@Composable () -> Unit)? = if (playlists.size > 1) ({ PlaylistSwitcher(playlist?.name ?: t("Playlists")) { pickingPlaylist = true } }) else null
         // The playing channel's own choices (GitHub #190, trmdi): a sheet over this upright screen, the video playing on above.
         var phonePicker by remember { mutableStateOf<app.tiviate.ui.player.PickerKind?>(null) }
         phonePicker?.let { kind ->
@@ -204,7 +204,9 @@ fun PhoneHome() {
             }
         }
         fun picker(kind: app.tiviate.ui.player.PickerKind) = { phonePicker = kind }
+        val hasBackups = current?.let { it.backupCount > 0 || it.parsedBackups().isNotEmpty() } == true || playback.activeStream != null
         val actions = if (playback.channelKey == null) emptyList() else listOfNotNull(
+            if (hasBackups) ChannelAction(t("Sources"), "phone_action_sources", picker(app.tiviate.ui.player.PickerKind.SOURCES)) else null,
             ChannelAction(t("Audio"), "phone_action_audio", picker(app.tiviate.ui.player.PickerKind.AUDIO)),
             ChannelAction(t("Subtitles"), "phone_action_subtitles", picker(app.tiviate.ui.player.PickerKind.SUBTITLES)),
             ChannelAction(t("Subtitle sync"), "phone_action_subtitle_sync", picker(app.tiviate.ui.player.PickerKind.SUBTITLE_SYNC)),

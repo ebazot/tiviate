@@ -119,9 +119,18 @@ fun WelcomeScreen() {
     val sources: @Composable (Dp, Boolean) -> Unit = { height, phone ->
         val gap = if (phone) 12.dp else 16.dp
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+            SourceCard(
+                Icons.Rounded.Sync,
+                t("StreamForge"),
+                t("Pair this device with a 6-digit code"),
+                Modifier.fillMaxWidth().focusRequester(first).testTag("welcome_streamforge"),
+                if (phone) 96.dp else 110.dp,
+                phone,
+                primary = true,
+            ) { nav.push(Screen.StreamForgePairing) }
             // Both cards of a row grow together when a title wraps (narrow tablets, phones held sideways).
             Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                SourceCard(Icons.Rounded.Link, t("M3U link"), t("Paste a playlist web address"), Modifier.weight(1f).focusRequester(first), height, phone, primary = true) { nav.push(Screen.AddPlaylist(PlaylistType.M3U_URL)) }
+                SourceCard(Icons.Rounded.Link, t("M3U link"), t("Paste a playlist web address"), Modifier.weight(1f), height, phone) { nav.push(Screen.AddPlaylist(PlaylistType.M3U_URL)) }
                 SourceCard(Icons.Rounded.Key, t("Xtream Codes"), t("Server, username and password"), Modifier.weight(1f), height, phone) { nav.push(Screen.AddPlaylist(PlaylistType.XTREAM)) }
             }
             Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(gap)) {

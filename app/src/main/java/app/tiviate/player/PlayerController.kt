@@ -36,6 +36,8 @@ class PlayerController(
     private val settingsStore: SettingsStore,
     private val channels: ChannelRepository,
     private val scope: CoroutineScope,
+    private val streamForgeSync: app.tiviate.data.streamforge.StreamForgeSyncManager? = null,
+    private val streamForgeClient: app.tiviate.data.streamforge.StreamForgeClient? = null,
 ) {
     private var engineOrNull: Media3Engine? = null
     private var settings = AppSettings()
@@ -61,6 +63,19 @@ class PlayerController(
     private val _playingFrom = MutableStateFlow<PlaylistChannel?>(null)
     /** The stream on screen comes from this other playlist ([current] couldn't play); null = the channel's own link. */
     val playingFrom: StateFlow<PlaylistChannel?> = _playingFrom
+
+    /** StreamForge runtime active stream (from X-Stream-* headers, #EXT-X-ACTIVE-STREAM, or selected variant). */
+    private val _activeStream = MutableStateFlow<app.tiviate.core.streamforge.ActiveStreamInfo?>(null)
+    val activeStream: StateFlow<app.tiviate.core.streamforge.ActiveStreamInfo?> = _activeStream
+
+    /** Active playlist's StreamForge backup visibility ("FULL" | "STREAM_ONLY" | "HIDDEN"). */
+    private val _backupVisibility = MutableStateFlow<String?>(null)
+    val backupVisibility: StateFlow<String?> = _backupVisibility
+
+    /** StreamForge bounded failover state machine for the current channel tune. */
+    private val sfFailover = app.tiviate.core.streamforge.StreamFailoverState()
+    private val sfPlaylistMeta = java.util.concurrent.ConcurrentHashMap<Long, PlaylistEntity>()
+    private var sfAuthRecoveryTried = false
 
     /** This tune's failover: links tried (with their other format), what failed, the own link's issue, copies played. */
     private val tried = HashSet<String>()
@@ -136,6 +151,7 @@ class PlayerController(
         _catchup.value = null
         engineOrNull?.archiveSpan = null
         _playingFrom.value = null
+        _activeStream.value = null
         vodActive = true
         vodTitleRef = titleRef
         vodSubtitleOffsetMs = subtitleOffsetMs
@@ -172,18 +188,27 @@ class PlayerController(
 
     /** True when [channel] needs the PIN first (the request is then shown and replayed after it). */
     private fun needsPin(channel: ChannelEntity, retry: () -> Unit): Boolean {
+        val sfPlaylist = sfPlaylistMeta[channel.playlistId]
+        if (sfPlaylist != null && streamForgeSync?.requestPinGateIfNeeded(sfPlaylist, retry) == true) return true
         if (unlocked.value || !app.tiviate.data.Parental.locked(settings, channel)) return false
         pinForPlaylist = false
         pinRequest.value = retry
         return true
     }
 
-    /** True when switching to [playlistId] needs the PIN first (Lock with the PIN); [retry] runs once it is right. */
+    /** True when switching to [playlistId] needs the PIN first (Lock with the PIN or StreamForge pinProtected); [retry] runs once it is right. */
     fun needsPlaylistPin(playlistId: Long, retry: () -> Unit): Boolean {
+        val sfPlaylist = sfPlaylistMeta[playlistId]
+        if (sfPlaylist != null && streamForgeSync?.requestPinGateIfNeeded(sfPlaylist, retry) == true) return true
         if (unlocked.value || !app.tiviate.data.Parental.playlistLocked(settings, playlistId)) return false
         pinForPlaylist = true
         pinRequest.value = retry
         return true
+    }
+
+    /** Caches a playlist's StreamForge metadata (outputMode, backupVisibility, pinProtected) for synchronous player checks. */
+    fun cachePlaylistMeta(playlist: PlaylistEntity) {
+        sfPlaylistMeta[playlist.id] = playlist
     }
 
     /** Sleep timer: app-wide, so it keeps counting in the guide too. */
@@ -214,6 +239,7 @@ class PlayerController(
                     it.onGiveUp = ::failover
                     it.onArchiveIgnored = ::archiveIgnored
                     it.onNotice = { text -> notices.tryEmit(text) }
+                    it.onActiveStream = { info -> _activeStream.value = info }
                     syncSubtitleOffset()
                 }
             }
@@ -254,9 +280,17 @@ class PlayerController(
         vodSubtitleOffsetMs = null
         syncSubtitleOffset()
         resetChain()
-        if (!servers.containsKey(channel.playlistId)) scope.launch {
-            channels.playlist(channel.playlistId)?.let { p -> servers[p.id] = p.xtreamServer.orEmpty() to p.xtreamBackupServers.orEmpty() }
+        val cachedPlaylist = sfPlaylistMeta[channel.playlistId]
+        if (!servers.containsKey(channel.playlistId) || cachedPlaylist == null) scope.launch {
+            channels.playlist(channel.playlistId)?.let { p ->
+                servers[p.id] = p.xtreamServer.orEmpty() to p.xtreamBackupServers.orEmpty()
+                sfPlaylistMeta[p.id] = p
+                if (_current.value?.playlistId == p.id) {
+                    _backupVisibility.value = p.streamForgeBackupVisibility
+                }
+            }
         }
+        _backupVisibility.value = cachedPlaylist?.streamForgeBackupVisibility
         val copy = movedTo[channel.id]?.takeIf { settings.failoverToOtherPlaylists && allowed(it.channel) }
         if (copy != null) playCopy(copy) else playOwn(channel, playlistUserAgent)
         scope.launch { settingsStore.update { it.copy(lastChannelKey = channel.stableKey, lastChannelPlaylistId = channel.playlistId) } }
@@ -266,11 +300,114 @@ class PlayerController(
 
     private fun playOwn(channel: ChannelEntity, playlistUserAgent: String?) {
         _playingFrom.value = null
+        val playlist = sfPlaylistMeta[channel.playlistId]
+        val outputMode = playlist?.streamForgeOutputMode ?: app.tiviate.core.streamforge.StreamForgePlaylist.OUTPUT_PROXY
+        val primaryMeta = channel.parsedStreamMeta()
+        val backups = channel.parsedBackups()
+        val candidate = sfFailover.reset(channel.stableKey, channel.streamUrl, primaryMeta, backups, outputMode)
+        val initialActive = if (primaryMeta != null || backups.isNotEmpty() || playlist?.streamForgeId != null) {
+            app.tiviate.core.streamforge.ActiveStreamInfo(
+                channelId = channel.streamForgeChannelId ?: primaryMeta?.id,
+                activeId = primaryMeta?.id ?: channel.streamForgeChannelId,
+                role = app.tiviate.core.streamforge.ActiveStreamInfo.ROLE_PRIMARY,
+                priority = 0,
+                provider = primaryMeta?.provider,
+                name = primaryMeta?.name ?: channel.name,
+                format = candidate.format,
+                failover = "none",
+            )
+        } else null
+        _activeStream.value = initialActive
         markTried(channel.streamUrl)
+        // Initial automatic playback plays primary URL WITHOUT strict=1 so server pre-route/runtime failover works.
         engine.play(
             channel.streamUrl, headers(channel), userAgent(channel, playlistUserAgent), channel.stableKey,
-            drm = DrmSupport.of(channel), manifestMime = DrmSupport.mime(channel.manifestType),
+            drm = DrmSupport.of(channel), manifestMime = formatMime(candidate.format) ?: DrmSupport.mime(channel.manifestType),
         )
+        engine.setActiveStreamInfo(initialActive)
+    }
+
+    /**
+     * Manual StreamForge stream / backup variant switch from the in-player Stream Switcher.
+     * Uses `&strict=1`, closes the previous stream first (`max_connections = 1`), and applies format-aware
+     * MIME type (`HLS` vs `MPEGTS`). Also supports archive catch-up backup switching via `?utc=&lutc=&backup=&strict=1`.
+     */
+    fun selectStreamForgeVariant(variantKey: String) {
+        val own = _current.value ?: return
+        if (vodActive) return
+        val candidate = sfFailover.selectManual(variantKey) ?: return
+        val activeCatchup = _catchup.value
+        val targetUrl = if (activeCatchup != null) {
+            val backupParam = if (candidate.key == app.tiviate.core.streamforge.StreamFailoverState.KEY_PRIMARY) "primary" else candidate.key
+            app.tiviate.core.streamforge.StreamForgeUrls.liveCatchupUrl(
+                liveUrl = own.streamUrl,
+                startMs = activeCatchup.startMs,
+                nowMs = System.currentTimeMillis(),
+                backupId = backupParam,
+                strict = true,
+            )
+        } else {
+            candidate.url
+        }
+        val info = app.tiviate.core.streamforge.ActiveStreamInfo(
+            channelId = own.streamForgeChannelId,
+            activeId = if (candidate.key == app.tiviate.core.streamforge.StreamFailoverState.KEY_PRIMARY) own.streamForgeChannelId else candidate.key,
+            role = candidate.role,
+            priority = candidate.priority,
+            provider = candidate.provider,
+            name = candidate.name,
+            format = candidate.format,
+            failover = "manual",
+            failoverReason = "manual_selection",
+        )
+        _activeStream.value = info
+        _playingFrom.value = null
+        // Cleanly release previous stream connection before opening the new variant (max_connections = 1 safety).
+        engine.stop()
+        engine.play(
+            targetUrl, headers(own), userAgent(own, lastUserAgent), own.stableKey,
+            drm = DrmSupport.of(own), manifestMime = formatMime(candidate.format) ?: DrmSupport.mime(own.manifestType),
+            quick = true,
+        )
+        engine.setActiveStreamInfo(info)
+    }
+
+    /**
+     * Loads fresh StreamForge stream variants (Primary + Backups) for the in-player Stream Switcher.
+     * In Xtream mode when `server_info.extensions.stream_backups.version >= 1`, fetches live health
+     * via `action=get_stream_backups&stream_id={id}` and updates the failover state machine.
+     */
+    suspend fun loadStreamForgeVariants(channel: ChannelEntity): Pair<app.tiviate.core.streamforge.StreamMeta?, List<app.tiviate.core.streamforge.BackupStream>> {
+        val playlist = sfPlaylistMeta[channel.playlistId] ?: channels.playlist(channel.playlistId)?.also { sfPlaylistMeta[it.id] = it }
+        var primary = channel.parsedStreamMeta()
+        var backups = channel.parsedBackups()
+        if (playlist != null &&
+            playlist.type == app.tiviate.data.db.PlaylistType.XTREAM &&
+            playlist.xtreamStreamBackupsVersion >= 1 &&
+            streamForgeClient != null &&
+            !playlist.xtreamServer.isNullOrBlank() &&
+            !playlist.xtreamUser.isNullOrBlank() &&
+            !playlist.xtreamPass.isNullOrBlank()
+        ) {
+            val streamId = channel.streamForgeChannelId ?: channel.stableKey.removePrefix("x:").substringBefore('@').substringBefore('#')
+            val creds = app.tiviate.core.xtream.XtreamCredentials(playlist.xtreamServer, playlist.xtreamUser, playlist.xtreamPass)
+            val live = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                streamForgeClient.fetchXtreamBackups(creds, streamId, playlist.userAgent)
+            }
+            if (live != null) {
+                if (live.primary != null) primary = live.primary
+                if (live.backups.isNotEmpty()) backups = live.backups
+                if (!live.backupVisibility.isNullOrBlank()) _backupVisibility.value = live.backupVisibility
+                sfFailover.updateHealth(primary, backups)
+            }
+        }
+        return primary to backups
+    }
+
+    private fun formatMime(format: String?): String? = when (format?.uppercase()) {
+        "HLS" -> androidx.media3.common.MimeTypes.APPLICATION_M3U8
+        "MPEGTS", "TS" -> androidx.media3.common.MimeTypes.VIDEO_MP2T
+        else -> null
     }
 
     /** Its own engine key: stable keys repeat across playlists, and the viewer's row must never rewrite the copy's link. */
@@ -313,19 +450,88 @@ class PlayerController(
         attempts.clear()
         ownIssue = null
         copies = 0
+        sfAuthRecoveryTried = false
     }
 
     internal fun allowed(c: ChannelEntity) = unlocked.value || !app.tiviate.data.Parental.locked(settings, c)
 
     /**
-     * The engine gave up on the live channel: the same channel from another playlist plays, or the own link once
-     * more after a remembered copy, or else the error card says what was tried. False = the error card as before.
+     * The engine gave up on the live channel:
+     * 1. StreamForge 401/403 token-rotation self-healing (calls devices/me and retries once with rotated token)
+     * 2. StreamForge bounded multi-stream failover (DIRECT->proxy=1 once, then untested backups with &strict=1 in health/priority order)
+     * 3. Xtream backup server addresses / sibling copies / other playlists
+     * 4. Error card with Retry when all candidates are exhausted (never loops infinitely).
      */
     private fun failover(issue: PlaybackIssue, detail: String?): Boolean {
         val own = _current.value ?: return false
-        if (vodActive || _catchup.value != null) return false
+        if (vodActive) return false
+
+        // 1. StreamForge 401/403 token-rotation self-healing on live or timeshift streams.
+        val isAuthFailure = detail?.contains("401") == true || detail?.contains("403") == true || issue == PlaybackIssue.ACCESS_DENIED
+        val sfPlaylist = sfPlaylistMeta[own.playlistId]
+        if (isAuthFailure && !sfAuthRecoveryTried && sfPlaylist?.streamForgeId != null && streamForgeSync != null) {
+            sfAuthRecoveryTried = true
+            val started = engine.startCount
+            scope.launch {
+                val recovered = runCatching { streamForgeSync.recoverFromAuthError(own.playlistId) }.getOrDefault(false)
+                val e = engineOrNull ?: return@launch
+                if (e.startCount != started || e.state.value.channelKey == null) return@launch
+                if (recovered) {
+                    val refreshed = channels.byKey(own.playlistId, own.stableKey) ?: own
+                    val updatedPlaylist = channels.playlist(own.playlistId)
+                    updatedPlaylist?.let { sfPlaylistMeta[it.id] = it }
+                    val cPlay = _catchup.value
+                    if (cPlay != null) {
+                        playCatchup(refreshed, updatedPlaylist, cPlay.title, cPlay.startMs, cPlay.stopMs)
+                    } else {
+                        _current.value = refreshed
+                        playOwn(refreshed, updatedPlaylist?.userAgent ?: lastUserAgent)
+                    }
+                    return@launch
+                }
+                e.showIssue(issue, detail)
+            }
+            return true
+        }
+
+        if (_catchup.value != null) return false
+
+        // 2. StreamForge bounded primary -> proxy=1 (DIRECT) -> ordered backup failover (with strict=1).
         val from = _playingFrom.value
-        // The provider's backup addresses first: the same link on another of its servers.
+        if (from == null) {
+            val allowProxy = issue == PlaybackIssue.NO_CONNECTION || issue == PlaybackIssue.ACCESS_DENIED || issue == PlaybackIssue.CHANNEL_UNAVAILABLE
+            val sfNext = sfFailover.nextAfterFailure(allowProxyFallback = allowProxy)
+            if (sfNext != null) {
+                if (ownIssue == null) ownIssue = issue
+                attempts += listOfNotNull(sfNext.provider, detail).joinToString(": ")
+                val info = app.tiviate.core.streamforge.ActiveStreamInfo(
+                    channelId = own.streamForgeChannelId,
+                    activeId = if (sfNext.key == app.tiviate.core.streamforge.StreamFailoverState.KEY_PRIMARY) own.streamForgeChannelId else sfNext.key,
+                    role = sfNext.role,
+                    priority = sfNext.priority,
+                    provider = sfNext.provider,
+                    name = sfNext.name,
+                    format = sfNext.format,
+                    failover = if (sfNext.isProxyFallback) "runtime" else "runtime",
+                    failoverReason = detail ?: issue.name.lowercase(),
+                )
+                _activeStream.value = info
+                app.tiviate.data.EventLog.note(
+                    "StreamForge",
+                    if (sfNext.isProxyFallback) "${own.name}: DIRECT failed ($detail), retrying with proxy=1"
+                    else "${own.name}: failing over to ${sfNext.role} #${sfNext.priority} (${sfNext.provider ?: sfNext.key})",
+                )
+                engine.play(
+                    sfNext.url, headers(own), userAgent(own, lastUserAgent), own.stableKey,
+                    drm = DrmSupport.of(own), manifestMime = formatMime(sfNext.format) ?: DrmSupport.mime(own.manifestType),
+                    quick = true,
+                )
+                engine.setActiveStreamInfo(info)
+                return true
+            }
+        }
+
+        // 3. Existing provider backup servers & cross-playlist failover.
         val backup = if (from != null) null else servers[own.playlistId]?.let { (server, backups) ->
             app.tiviate.core.xtream.XtreamServers.onBackups(own.streamUrl, server.ifEmpty { null }, app.tiviate.core.xtream.XtreamServers.parse(backups))
         }?.firstOrNull { it !in tried }
@@ -362,7 +568,7 @@ class PlayerController(
         if (own == null || vodActive || _catchup.value != null) return engine.retryNow()
         resetChain()
         movedTo.remove(own.id)
-        if (engine.state.value.channelKey == own.stableKey) {
+        if (engine.state.value.channelKey == own.stableKey && !sfFailover.hasBackups()) {
             _playingFrom.value = null
             markTried(own.streamUrl)
             engine.retryNow()
@@ -382,8 +588,16 @@ class PlayerController(
      */
     fun playCatchup(channel: ChannelEntity, playlist: PlaylistEntity?, title: String?, startMs: Long, stopMs: Long): Boolean {
         if (!foreground) return false
+        playlist?.let { sfPlaylistMeta[it.id] = it }
         val now = System.currentTimeMillis()
-        val type = Catchup.effectiveType(channel.catchupType, channel.catchupSource, settings.catchupGuess)
+        val isStreamForge = playlist?.type == app.tiviate.data.db.PlaylistType.STREAMFORGE ||
+            app.tiviate.core.streamforge.StreamForgeUrls.isStreamForgeTokenLiveUrl(channel.streamUrl)
+        val rawType = if (isStreamForge && (channel.catchupDays ?: 0) > 0 && channel.catchupSource.isNullOrBlank()) {
+            Catchup.STREAMFORGE
+        } else {
+            channel.catchupType
+        }
+        val type = Catchup.effectiveType(rawType, channel.catchupSource, settings.catchupGuess)
         val onAir = Catchup.fromStart(type, channel.catchupSource, channel.catchupDays, startMs, stopMs, now)
         if (!onAir && !Catchup.available(type, channel.catchupSource, channel.catchupDays, startMs, stopMs, now)) return false
         if (needsPin(channel) { playCatchup(channel, playlist, title, startMs, stopMs) }) return true
@@ -398,12 +612,27 @@ class PlayerController(
         _current.value?.takeIf { it.stableKey != channel.stableKey }?.let { _previous.value = it }
         _current.value = channel
         _catchup.value = CatchupPlay(title, startMs, stopMs)
+        sfFailover.reset(
+            channel.stableKey, channel.streamUrl, channel.parsedStreamMeta(), channel.parsedBackups(),
+            playlist?.streamForgeOutputMode ?: app.tiviate.core.streamforge.StreamForgePlaylist.OUTPUT_PROXY,
+        )
+        _backupVisibility.value = playlist?.streamForgeBackupVisibility
         // The bar measures the programme the guide announced, not the window the provider served.
         engine.archiveSpan = startMs to stopMs
         engine.archiveToNow = onAir
         engine.archiveLive = channel.streamUrl
         engine.archiveFrom = { from ->
-            Catchup.urls(type, channel.catchupSource, channel.streamUrl, from, stopMs, System.currentTimeMillis(), serverZone ?: Catchup.UTC, local = serverZone ?: java.util.TimeZone.getDefault())
+            val currentNow = System.currentTimeMillis()
+            if (type == Catchup.STREAMFORGE) {
+                val parts = app.tiviate.core.streamforge.StreamForgeUrls.parseLiveUrl(channel.streamUrl)
+                val tsUtc = parts?.token?.let { tok ->
+                    app.tiviate.core.streamforge.StreamForgeUrls.timeshiftUtcUrl(parts.baseUrl, tok, parts.channelId, from, currentNow)
+                }
+                val liveUtc = app.tiviate.core.streamforge.StreamForgeUrls.liveCatchupUrl(channel.streamUrl, from, currentNow)
+                listOfNotNull(tsUtc, liveUtc) + Catchup.urls(type, channel.catchupSource, channel.streamUrl, from, stopMs, currentNow, Catchup.UTC, local = Catchup.UTC)
+            } else {
+                Catchup.urls(type, channel.catchupSource, channel.streamUrl, from, stopMs, currentNow, serverZone ?: Catchup.UTC, local = serverZone ?: java.util.TimeZone.getDefault())
+            }
         }
         _playingFrom.value = null
         vodActive = false
@@ -544,6 +773,7 @@ class PlayerController(
         _catchup.value = null
         engineOrNull?.archiveSpan = null
         _playingFrom.value = null
+        _activeStream.value = null
     }
 
     fun release() {

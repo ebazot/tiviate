@@ -47,6 +47,10 @@ sealed interface Screen {
     data object MultiView : Screen
     /** "Ask Tiviate": the AI assistant. */
     data object Assistant : Screen
+    /** StreamForge 6-digit device pairing screen (WebSocket + polling fallback + QR code). */
+    data object StreamForgePairing : Screen
+    /** Shown when paired with StreamForge but no active playlists are currently assigned. */
+    data object NoActivePlaylists : Screen
 }
 
 /** A tiny back stack; screens are cheap to recreate and state that must survive lives in view models/DB. */

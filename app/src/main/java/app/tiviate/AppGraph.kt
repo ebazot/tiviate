@@ -39,7 +39,44 @@ class AppGraph(context: Context) {
             // e.g. storage full while saving watch history: log it, keep playing.
             kotlinx.coroutines.CoroutineExceptionHandler { _, e -> android.util.Log.w("Tiviate", "Background task failed", e) },
     )
-    val channels: ChannelRepository by lazy { ChannelRepository(db, sortSetting = settings.settings.map { it.channelSort }, favoritesSort = settings.settings.map { it.favoritesSort }, repeatsAsSources = settings.settings.map { it.repeatsAsSources }, plainNames = settings.settings.map { it.plainChannelNames }, qualityFirst = settings.settings.map { if (it.qualityCopiesAsOne) it.preferredQuality.rank else 0 }) }
+    val streamForgeStore: app.tiviate.data.streamforge.StreamForgeStore by lazy {
+        app.tiviate.data.streamforge.StreamForgeStore.create(appContext)
+    }
+    val streamForgeClient: app.tiviate.data.streamforge.StreamForgeClient by lazy {
+        app.tiviate.data.streamforge.StreamForgeClient(http)
+    }
+    val streamForgeSync: app.tiviate.data.streamforge.StreamForgeSyncManager by lazy {
+        app.tiviate.data.streamforge.StreamForgeSyncManager(
+            db = db,
+            store = streamForgeStore,
+            client = streamForgeClient,
+            settings = settings,
+            syncPlaylistChannels = { id -> playlists.syncChannels(id) },
+            syncPlaylistEpg = { id -> playlists.refreshGuide(id) },
+        )
+    }
+    val streamForgePairing: app.tiviate.data.streamforge.StreamForgePairingManager by lazy {
+        app.tiviate.data.streamforge.StreamForgePairingManager(
+            client = streamForgeClient,
+            store = streamForgeStore,
+            onConfirmed = { serverUrl, conf ->
+                streamForgeSync.applyPairedPlaylists(serverUrl, conf.playlists)
+            },
+        )
+    }
+
+    val channels: ChannelRepository by lazy {
+        ChannelRepository(
+            db,
+            sortSetting = settings.settings.map { it.channelSort },
+            favoritesSort = settings.settings.map { it.favoritesSort },
+            repeatsAsSources = settings.settings.map { it.repeatsAsSources },
+            plainNames = settings.settings.map { it.plainChannelNames },
+            qualityFirst = settings.settings.map { if (it.qualityCopiesAsOne) it.preferredQuality.rank else 0 },
+            onFavoriteSync = { ch, added -> streamForgeSync.syncFavorite(ch, added) },
+            syncScope = appScope,
+        )
+    }
     /** Long press of Back: return to fullscreen from anywhere (TiviMate's "Long Back"). */
     /** A channel picked on the TV home screen (playlist id, channel key), until the app opens it. */
     val openChannel = kotlinx.coroutines.flow.MutableStateFlow<Pair<Long, String>?>(null)
@@ -118,15 +155,33 @@ class AppGraph(context: Context) {
                 if (p?.url == null || p.xtreamUser == null) null else app.tiviate.data.stalker.StalkerLinks.boxHeaders(p.url, p.xtreamUser)
             }.orEmpty()
         }
-        PlayerController(appContext, http, settings, channels, appScope)
+        PlayerController(appContext, http, settings, channels, appScope, streamForgeSync = streamForgeSync, streamForgeClient = streamForgeClient)
     }
 
     val playlists: PlaylistRepository by lazy {
         PlaylistRepository(
             db = db,
             http = http,
-            playlistSyncer = PlaylistSyncer(db, http, openLocal = ::openLocal, skipHiddenGroups = { settings.settings.first().skipHiddenGroups }, oneNumberForRepeats = { settings.settings.first().oneNumberForRepeats }, plainNames = { settings.settings.first().plainChannelNames }, looseGuideMatch = { settings.settings.first().looseGuideMatch }, guideIdOnly = { settings.settings.first().guideIdOnly }, stalker = stalker),
-            epgSyncer = EpgSyncer(db, http, newPullParser = { Xml.newPullParser() }, pastDays = { settings.settings.first().epgPastDays }, descriptions = { settings.settings.first().guideDescriptions }, looseMatch = { settings.settings.first().looseGuideMatch }, idOnlyMatch = { settings.settings.first().guideIdOnly }, channelOffsets = { app.tiviate.data.GuideOffsets.decode(settings.settings.first().guideOffsets) }, stalker = stalker),
+            playlistSyncer = PlaylistSyncer(
+                db, http, openLocal = ::openLocal,
+                skipHiddenGroups = { settings.settings.first().skipHiddenGroups },
+                oneNumberForRepeats = { settings.settings.first().oneNumberForRepeats },
+                plainNames = { settings.settings.first().plainChannelNames },
+                looseGuideMatch = { settings.settings.first().looseGuideMatch },
+                guideIdOnly = { settings.settings.first().guideIdOnly },
+                stalker = stalker,
+                onAuthFailure = { pid -> streamForgeSync.recoverFromAuthError(pid) },
+            ),
+            epgSyncer = EpgSyncer(
+                db, http, newPullParser = { Xml.newPullParser() },
+                pastDays = { settings.settings.first().epgPastDays },
+                descriptions = { settings.settings.first().guideDescriptions },
+                looseMatch = { settings.settings.first().looseGuideMatch },
+                idOnlyMatch = { settings.settings.first().guideIdOnly },
+                channelOffsets = { app.tiviate.data.GuideOffsets.decode(settings.settings.first().guideOffsets) },
+                stalker = stalker,
+                onAuthFailure = { pid -> streamForgeSync.recoverFromAuthError(pid) },
+            ),
             librarySyncer = app.tiviate.data.sync.LibrarySyncer(db, http, stalker = stalker),
             scope = appScope,
             appUpdatedAt = { appContext.packageManager.getPackageInfo(appContext.packageName, 0).lastUpdateTime },

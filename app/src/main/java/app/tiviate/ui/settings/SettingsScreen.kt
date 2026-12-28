@@ -172,6 +172,7 @@ private enum class Section(val tag: String, val english: String, val icon: Image
     GENERAL("section_general", "General", Icons.Rounded.Tune),
     AI("section_ai", "AI assistant", Icons.Rounded.AutoAwesome),
     PLAYLISTS("section_playlists", "Playlists", Icons.Rounded.PlaylistPlay),
+    STREAMFORGE("section_streamforge", "StreamForge", Icons.Rounded.Sync),
     GUIDE("section_guide", "TV guide", Icons.Rounded.CalendarMonth),
     SPORTS("section_sports", "Sports", Icons.Rounded.SportsSoccer),
     APPEARANCE("section_appearance", "Appearance", Icons.Rounded.Palette),
@@ -470,6 +471,7 @@ private fun SectionTiles(modifier: Modifier, header: @Composable () -> Unit = {}
 /** A tile's second line: the section's current value where one says it all, else what it holds (texts already translated). */
 private fun sectionSummary(s: Section, settings: AppSettings): String? = when (s) {
     Section.GENERAL -> settings.language?.let { tag -> app.tiviate.ui.I18n.LANGUAGES.firstOrNull { it.first == tag }?.second } ?: t("TV's language")
+    Section.STREAMFORGE -> t("Pairing & auto-updates")
     Section.GUIDE -> t("TV guide sources")
     Section.SPORTS -> if (settings.showSports) t("On") else t("Off")
     Section.APPEARANCE -> settings.accent.label
@@ -488,6 +490,7 @@ private fun SectionContent(section: Section) {
                 Section.GENERAL -> GeneralSection()
                 Section.AI -> AiSection()
                 Section.PLAYLISTS -> PlaylistsSection()
+                Section.STREAMFORGE -> StreamForgeSettingsSection()
                 Section.GUIDE -> GuideSection()
                 Section.SPORTS -> SportsSection()
                 Section.APPEARANCE -> AppearanceSection()
@@ -1704,6 +1707,7 @@ private fun PlaylistsSection() {
         }
         // Rows, not a line of buttons: Down walks through them like the settings (design A); same words as the welcome screen.
         Heading(t("Add another playlist"))
+        NavRow(t("StreamForge"), { nav.push(Screen.StreamForgePairing) }, tag = "add_streamforge", caption = t("Pair with a 6-digit code"), icon = Icons.Rounded.Sync)
         NavRow(t("M3U link"), { nav.push(Screen.AddPlaylist(PlaylistType.M3U_URL)) }, caption = t("Paste a playlist web address"), icon = Icons.Rounded.Link)
         NavRow(t("Xtream Codes"), { nav.push(Screen.AddPlaylist(PlaylistType.XTREAM)) }, caption = t("Server, username and password"), icon = Icons.Rounded.Key)
         NavRow(t("Stalker portal"), { nav.push(Screen.AddPlaylist(PlaylistType.STALKER)) }, tag = "add_stalker", caption = t("Portal address and MAC"))
@@ -1853,6 +1857,7 @@ private fun PlaylistCard(index: Int, p: PlaylistEntity, active: Boolean, movable
         PlaylistType.M3U_FILE -> Icons.Rounded.FolderOpen
         PlaylistType.XTREAM -> Icons.Rounded.Dns
         PlaylistType.STALKER -> Icons.Rounded.Router
+        PlaylistType.STREAMFORGE -> Icons.Rounded.Sync
     }
     // Design A: the playlist is one panel of rows in the Settings list (they group by themselves): what it is first,
     // then each action as a row with a › that Down reaches, instead of a block of small buttons.
@@ -1865,7 +1870,9 @@ private fun PlaylistCard(index: Int, p: PlaylistEntity, active: Boolean, movable
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(p.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(color = Tokens.Text, fontSize = 19.sp, fontWeight = FontWeight.Bold))
                     if (active) Text(t("Active"), style = TextStyle(color = Tokens.Background, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold), modifier = Modifier.background(Tokens.Cyan, Tokens.PillShape).padding(horizontal = 10.dp, vertical = 2.dp))
-                    if (!p.enabled) Text(t("Off"), style = TextStyle(color = Tokens.Text, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold), modifier = Modifier.background(Tokens.TextSecondary.copy(alpha = 0.35f), Tokens.PillShape).padding(horizontal = 10.dp, vertical = 2.dp).testTag("playlist_off_$index"))
+                    if (p.streamForgePrimary) Text(t("Default"), style = TextStyle(color = Tokens.Cyan, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold), modifier = Modifier.background(Tokens.Cyan.copy(alpha = 0.16f), Tokens.PillShape).padding(horizontal = 10.dp, vertical = 2.dp))
+                    if (p.streamForgePinProtected) Text(t("PIN"), style = TextStyle(color = Tokens.Text, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold), modifier = Modifier.background(Tokens.Raised, Tokens.PillShape).padding(horizontal = 8.dp, vertical = 2.dp))
+                    if (!p.enabled) Text(if (p.streamForgeId != null) t("Inactive") else t("Off"), style = TextStyle(color = Tokens.Text, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold), modifier = Modifier.background(Tokens.TextSecondary.copy(alpha = 0.35f), Tokens.PillShape).padding(horizontal = 10.dp, vertical = 2.dp).testTag("playlist_off_$index"))
                 }
                 Text(
                     when (p.type) {
@@ -1873,6 +1880,7 @@ private fun PlaylistCard(index: Int, p: PlaylistEntity, active: Boolean, movable
                         PlaylistType.M3U_FILE -> t("Local file")
                         PlaylistType.XTREAM -> t("Xtream Codes")
                         PlaylistType.STALKER -> t("Stalker portal")
+                        PlaylistType.STREAMFORGE -> t("StreamForge")
                     },
                     style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.CaptionSize),
                 )

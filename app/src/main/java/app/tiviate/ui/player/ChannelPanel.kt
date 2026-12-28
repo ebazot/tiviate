@@ -641,6 +641,7 @@ internal fun ChannelRow(
                         style = TextStyle(color = if (isPlaying) Tokens.Cyan else Tokens.Text, fontSize = Tokens.BodySize, fontWeight = FontWeight.SemiBold),
                     )
                     ArchiveMark(channel)
+                    BackupCountBadge(channel)
                     if (isPlaying) app.tiviate.ui.guide.PlayingBars("channel_playing")
                 }
                 val p = info?.now
@@ -865,8 +866,37 @@ internal fun groupCountsShown(): Boolean {
 @Composable
 internal fun ArchiveMark(channel: ChannelEntity) {
     if (!app.tiviate.core.catchup.Catchup.supported(channel.catchupType, channel.catchupSource)) return
-    androidx.tv.material3.Icon(
-        androidx.compose.material.icons.Icons.Rounded.History, contentDescription = t("Catch-up"), tint = Tokens.TextSecondary,
-        modifier = Modifier.size(16.dp).testTag("channel_archive"),
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier.testTag("channel_archive"),
+    ) {
+        androidx.tv.material3.Icon(
+            androidx.compose.material.icons.Icons.Rounded.History, contentDescription = t("Catch-up"), tint = Tokens.Cyan,
+            modifier = Modifier.size(14.dp),
+        )
+        val days = channel.catchupDays?.takeIf { it > 0 }
+        if (days != null) {
+            Text(
+                "${days}d",
+                maxLines = 1,
+                style = TextStyle(color = Tokens.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+            )
+        }
+    }
+}
+
+/** Compact "+N" backup stream count badge for StreamForge / Xtream backup-enabled channels. */
+@Composable
+internal fun BackupCountBadge(channel: ChannelEntity) {
+    val count = channel.backupCount.takeIf { it > 0 } ?: return
+    Text(
+        "+$count",
+        maxLines = 1,
+        modifier = Modifier
+            .background(Tokens.Raised, RoundedCornerShape(6.dp))
+            .padding(horizontal = 5.dp, vertical = 1.dp)
+            .testTag("channel_backup_badge"),
+        style = TextStyle(color = Tokens.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold),
     )
 }

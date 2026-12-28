@@ -382,4 +382,5 @@ val app.tiviate.data.db.PlaylistEntity.needsLogin: Boolean
         app.tiviate.data.db.PlaylistType.M3U_URL -> url.isNullOrBlank()
         app.tiviate.data.db.PlaylistType.STALKER -> xtreamUser.isNullOrBlank()
         app.tiviate.data.db.PlaylistType.M3U_FILE -> false
+        app.tiviate.data.db.PlaylistType.STREAMFORGE -> streamForgeToken.isNullOrBlank()
     }

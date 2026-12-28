@@ -87,6 +87,10 @@ fun AddPlaylistScreen(type: PlaylistType, editId: Long? = null) {
     val nav = LocalNavigator.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    if (type == PlaylistType.STREAMFORGE) {
+        LaunchedEffect(Unit) { nav.back(); nav.push(Screen.StreamForgePairing) }
+        return
+    }
     // A playlist locked with the PIN opens its page only with it (Back leaves).
     val unlocked by graph.player.unlocked.collectAsStateWithLifecycle()
     if (editId != null && !unlocked && app.tiviate.data.Parental.playlistLocked(graph.settings.latest, editId)) {
@@ -163,6 +167,7 @@ fun AddPlaylistScreen(type: PlaylistType, editId: Long? = null) {
                     PlaylistType.M3U_FILE -> repo.updateM3uFile(editId, name, fileUri!!, epgUrl)
                     PlaylistType.XTREAM -> repo.updateXtream(editId, name, XtreamCredentials(server, username, password), preferHls, userAgent, backups)
                     PlaylistType.STALKER -> repo.updateStalker(editId, name, url, StalkerUrls.mac(username)!!, userAgent, StalkerBox.encode(serial, deviceId, stalkerLogin, stalkerPassword))
+                    PlaylistType.STREAMFORGE -> { nav.back(); nav.push(Screen.StreamForgePairing); return@launch }
                 }
                 nav.push(Screen.Syncing(editId, isEdit = true)) // reload with the new details
                 return@launch
@@ -172,6 +177,7 @@ fun AddPlaylistScreen(type: PlaylistType, editId: Long? = null) {
                 PlaylistType.M3U_FILE -> repo.addM3uFile(name.ifBlank { t("Local playlist") }, fileUri!!, epgUrl)
                 PlaylistType.XTREAM -> repo.addXtream(name.ifBlank { defaultName(server) }, XtreamCredentials(server, username, password), preferHls, userAgent, backups)
                 PlaylistType.STALKER -> repo.addStalker(name.ifBlank { defaultName(url) }, url, StalkerUrls.mac(username)!!, userAgent, StalkerBox.encode(serial, deviceId, stalkerLogin, stalkerPassword))
+                PlaylistType.STREAMFORGE -> { nav.back(); nav.push(Screen.StreamForgePairing); return@launch }
             }
             nav.push(Screen.Syncing(id))
         }
@@ -297,6 +303,7 @@ fun AddPlaylistScreen(type: PlaylistType, editId: Long? = null) {
                     TvTextField(t("TV guide address"), epgUrl, { epgUrl = it }, tag = "field_epg")
                 }
             }
+            PlaylistType.STREAMFORGE -> Unit
         }
     }
     // The fields in rounded panels, as in Settings: what the provider gave first, then what can be left empty.
@@ -348,6 +355,7 @@ fun AddPlaylistScreen(type: PlaylistType, editId: Long? = null) {
                         TvTextField(t("TV guide address"), epgUrl, { epgUrl = it }, toSave, tag = "field_epg")
                     }
                 }
+                PlaylistType.STREAMFORGE -> Unit
             }
     }
     val buttons = @Composable {
@@ -463,6 +471,7 @@ private fun typeIcon(type: PlaylistType): ImageVector = when (type) {
     PlaylistType.XTREAM -> Icons.Rounded.Key
     PlaylistType.STALKER -> Icons.Rounded.Router
     PlaylistType.M3U_FILE -> Icons.Rounded.Description
+    PlaylistType.STREAMFORGE -> Icons.Rounded.Stream
 }
 
 private fun title(type: PlaylistType) = when (type) {
@@ -470,6 +479,7 @@ private fun title(type: PlaylistType) = when (type) {
     PlaylistType.XTREAM -> t("Xtream Codes")
     PlaylistType.M3U_FILE -> t("Local file")
     PlaylistType.STALKER -> t("Stalker portal")
+    PlaylistType.STREAMFORGE -> t("StreamForge")
 }
 
 private fun help(type: PlaylistType) = when (type) {
@@ -477,6 +487,7 @@ private fun help(type: PlaylistType) = when (type) {
     PlaylistType.XTREAM -> t("Enter the login details from your provider. Channels, groups and the TV guide are loaded automatically.")
     PlaylistType.M3U_FILE -> t("Pick an .m3u or .m3u8 file stored on this device or on a USB drive.")
     PlaylistType.STALKER -> t("Enter the portal address and the MAC address your provider registered for you. Channels and groups load automatically; for the TV guide, add your provider's XMLTV link in Settings → TV guide.")
+    PlaylistType.STREAMFORGE -> t("Pair this device with your StreamForge server using a 6-digit code.")
 }
 
 private fun validate(type: PlaylistType, url: String, server: String, user: String, pass: String, file: String?): String? = when (type) {
@@ -488,6 +499,7 @@ private fun validate(type: PlaylistType, url: String, server: String, user: Stri
         StalkerUrls.mac(user) == null -> t("Enter the MAC address, for example 00:1A:79:12:34:56")
         else -> null
     }
+    PlaylistType.STREAMFORGE -> null
 }
 
 private fun defaultName(address: String): String =

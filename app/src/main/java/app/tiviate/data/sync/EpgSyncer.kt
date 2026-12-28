@@ -48,6 +48,8 @@ class EpgSyncer(
     private val channelOffsets: suspend () -> Map<String, Int> = { emptyMap() },
     /** Stalker portals' own guides (GitHub #142), for portal playlists without a guide link. */
     private val stalker: app.tiviate.data.stalker.StalkerPortal? = null,
+    /** StreamForge 401/403 self-healing callback: syncs devices/me and returns true when caller should retry once. */
+    private val onAuthFailure: suspend (Long) -> Boolean = { false },
 ) {
 
     /** A guide being read: how far into the file (when the server gives its size) and the programmes so far. */
@@ -82,8 +84,11 @@ class EpgSyncer(
             return EpgSyncResult(0, 0, sources.size)
         }
         val everyPlaylist = (db.playlists().all().filter { it.enabled }.map { it.id } + playlists.map { it.id }).distinct()
-        // Channels with an archive keep their programmes for as long as the archive reaches (catch-up).
-        val archiveMs = maxOf(pastMs, (everyPlaylist.maxOfOrNull { db.channels().archiveDays(it).first() } ?: 0).coerceAtMost(14) * DAY)
+        // Channels with an archive keep their programmes for as long as the archive reaches.
+        val hasStreamForge = playlists.any { it.type == app.tiviate.data.db.PlaylistType.STREAMFORGE }
+        val maxArchiveDays = everyPlaylist.maxOfOrNull { db.channels().archiveDays(it).first() } ?: 0
+        val effectiveArchiveDays = if (hasStreamForge && maxArchiveDays > 0) maxOf(7, maxArchiveDays) else maxArchiveDays
+        val archiveMs = maxOf(pastMs, effectiveArchiveDays.coerceAtMost(30) * DAY)
         var shared: WantedChannels? = null
 
         var total = 0
@@ -94,7 +99,7 @@ class EpgSyncer(
             val wanted = if (owner != null) wantedFor(listOf(owner.id)) else shared ?: wantedFor(everyPlaylist).also { shared = it }
             try {
                 val base = total
-                total += syncSource(source, owner?.userAgent, wanted, pastMs, archiveMs) { n ->
+                total += syncSource(source, owner, wanted, pastMs, archiveMs) { n ->
                     onProgress(base + n)
                     progress.update { it?.copy(programmes = base + n) }
                 }
@@ -129,18 +134,23 @@ class EpgSyncer(
     }
 
     private suspend fun ensureAutoSource(playlist: PlaylistEntity) {
-        val url = playlist.epgUrl?.takeIf { it.isNotBlank() } ?: playlist.detectedEpgUrl
+        val rawUrl = playlist.epgUrl?.takeIf { it.isNotBlank() } ?: playlist.detectedEpgUrl
             // Report 292: an M3U link with the panel's login in it, and no guide named: the panel's own guide.
             ?: playlist.url?.takeIf { playlist.type == app.tiviate.data.db.PlaylistType.M3U_URL }
                 ?.let { app.tiviate.core.xtream.xtreamCredentialsFromM3uUrl(it) }?.let(app.tiviate.core.xtream.XtreamUrls::xmltv)
             // GitHub #142, report 322: a Stalker portal's own guide, as a MAG box shows it.
             ?: "$PORTAL_GUIDE${playlist.id}".takeIf { playlist.type == app.tiviate.data.db.PlaylistType.STALKER && stalker != null }
             ?: return
+        val url = if (playlist.type == app.tiviate.data.db.PlaylistType.STREAMFORGE) {
+            app.tiviate.core.streamforge.StreamForgeUrls.preferGzippedEpgUrl(rawUrl)
+        } else {
+            rawUrl
+        }
         val existing = db.epg().autoSource(playlist.id)
         if (existing == null) {
             db.epg().insertSource(EpgSourceEntity(url = url, name = playlist.name.let { if (it.endsWith("guide", ignoreCase = true)) it else "$it guide" }, origin = EpgOrigin.AUTO, playlistId = playlist.id))
         } else if (existing.url != url) {
-            db.epg().updateSource(existing.copy(url = url))
+            db.epg().updateSource(existing.copy(url = url, etag = null))
         }
     }
 
@@ -162,7 +172,7 @@ class EpgSyncer(
      */
     private val guideHttp: OkHttpClient by lazy { http.newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build() }
 
-    private suspend fun syncSource(source: EpgSourceEntity, userAgent: String?, wanted: WantedChannels, pastMs: Long, archiveMs: Long, onProgress: (Int) -> Unit): Int {
+    private suspend fun syncSource(source: EpgSourceEntity, owner: PlaylistEntity?, wanted: WantedChannels, pastMs: Long, archiveMs: Long, onProgress: (Int) -> Unit): Int {
         val generation = source.activeGeneration + 1
         db.epg().deleteGeneration(source.id, generation)
         val now = clock()
@@ -170,43 +180,87 @@ class EpgSyncer(
         val assigned = db.channels().overridesForSource(source.id).map { it.substringAfter(':') }.toSet()
         val handler = Writer(source, generation, wanted, onProgress, assigned, descriptions(), channelOffsets())
         // A playlist may list several guide links (comma-separated): each is read, one that fails doesn't stop the rest.
-        val links = source.url.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        var activeSource = source
+        val links = activeSource.url.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         var failure: Exception? = null
+        var newEtag: String? = null
+        var notModifiedOnly = false
+        val userAgent = owner?.userAgent
         // GitHub #130 (TCL, Android 9): a 580,000-programme guide read at the screen's own priority made garbage faster than
         // the collector freed it, and the UI thread waited on it: the remote stopped answering until the guide was in.
         val tid = android.os.Process.myTid()
         val priority = android.os.Process.getThreadPriority(tid)
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-        try { for (link in links) {
-            try {
-                if (link.startsWith(PORTAL_GUIDE)) { portalGuide(link, handler); handler.linkDone(); continue }
-                guideHttp.getOrThrow(link, userAgent, "Guide").use { response ->
-                    XmltvParser(newPullParser, windowStartMs = now - archiveMs, windowEndMs = now + futureMs)
-                        .parse(Decompress.wrap(counted(response.body.byteStream(), response.body.contentLength())), handler)
+        try {
+            if (links.size == 1 && !links[0].startsWith(PORTAL_GUIDE)) {
+                var link = links[0]
+                for (attempt in 0..1) {
+                    try {
+                        when (val cond = guideHttp.getConditionalOrThrow(link, userAgent, activeSource.etag, "Guide")) {
+                            ConditionalResponse.NotModified -> {
+                                notModifiedOnly = true
+                                break
+                            }
+                            is ConditionalResponse.Modified -> {
+                                newEtag = cond.etag
+                                cond.response.use { response ->
+                                    XmltvParser(newPullParser, windowStartMs = now - archiveMs, windowEndMs = now + futureMs)
+                                        .parse(Decompress.wrap(counted(response.body.byteStream(), response.body.contentLength())), handler)
+                                }
+                                handler.linkDone()
+                                break
+                            }
+                        }
+                    } catch (e: SyncException) {
+                        val pid = owner?.id
+                        if (attempt == 0 && pid != null && owner.streamForgeId != null && (e.httpCode == 401 || e.httpCode == 403) && onAuthFailure(pid)) {
+                            val refreshed = db.epg().source(activeSource.id)
+                            if (refreshed != null) {
+                                activeSource = refreshed
+                                link = refreshed.url.substringBefore(',').trim()
+                                continue
+                            }
+                        }
+                        throw e
+                    }
                 }
-                handler.linkDone()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (links.size == 1) throw e
-                failure = e
+            } else {
+                for (link in links) {
+                    try {
+                        if (link.startsWith(PORTAL_GUIDE)) { portalGuide(link, handler); handler.linkDone(); continue }
+                        guideHttp.getOrThrow(link, userAgent, "Guide").use { response ->
+                            XmltvParser(newPullParser, windowStartMs = now - archiveMs, windowEndMs = now + futureMs)
+                                .parse(Decompress.wrap(counted(response.body.byteStream(), response.body.contentLength())), handler)
+                        }
+                        handler.linkDone()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (links.size == 1) throw e
+                        failure = e
+                    }
+                }
             }
-        } } finally {
+        } finally {
             android.os.Process.setThreadPriority(tid, priority)
+        }
+        if (notModifiedOnly) {
+            db.epg().markNotModified(activeSource.id, now)
+            return 0
         }
         handler.flush()
         // Its playlist was deleted while the guide loaded (GitHub #90): what was written goes too.
-        if (db.epg().source(source.id) == null) {
-            db.epg().deleteProgrammes(source.id)
-            db.epg().deleteChannels(source.id)
+        if (db.epg().source(activeSource.id) == null) {
+            db.epg().deleteProgrammes(activeSource.id)
+            db.epg().deleteChannels(activeSource.id)
             return 0
         }
         if (handler.channels.isEmpty()) throw failure ?: SyncException("Guide has no channels — is this an XMLTV file?")
 
         // A link that failed this time keeps its guide channels (so channels stay linked) and their programmes.
-        if (failure == null) db.epg().replaceChannels(source.id, handler.channels) else handler.channels.chunked(500).forEach { db.epg().insertChannels(it) }
-        db.epg().swapGeneration(source.id, generation, now, now - pastMs, now - archiveMs, keepMissing = failure != null)
-        db.epg().source(source.id)?.let { db.epg().updateSource(it.copy(lastSyncAt = now, lastError = null)) }
+        if (failure == null) db.epg().replaceChannels(activeSource.id, handler.channels) else handler.channels.chunked(500).forEach { db.epg().insertChannels(it) }
+        db.epg().swapGeneration(activeSource.id, generation, now, now - pastMs, now - archiveMs, keepMissing = failure != null)
+        db.epg().markSyncedWithEtag(activeSource.id, newEtag ?: activeSource.etag, now)
         return handler.count
     }
 

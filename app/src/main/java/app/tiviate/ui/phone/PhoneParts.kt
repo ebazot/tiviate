@@ -231,12 +231,28 @@ fun PlaylistSwitcher(name: String, onClick: () -> Unit) {
     }
 }
 
-/** The phone's playlist chooser (GitHub #70): every enabled playlist, the active one ticked. */
+/** The phone's playlist chooser (GitHub #70): enabled playlists plus inactive StreamForge entries marked unavailable. */
 @Composable
 fun PlaylistPicker(playlists: List<PlaylistEntity>, activeId: Long?, onPick: (PlaylistEntity) -> Unit, onDismiss: () -> Unit) {
+    val visible = playlists.filter { it.enabled || it.streamForgeId != null }
     app.tiviate.ui.player.ChoiceDialog(
         t("Playlists"),
-        playlists.filter { it.enabled }.map { p -> app.tiviate.ui.player.Choice(p.name, p.id == activeId) { onDismiss(); if (p.id != activeId) onPick(p) } },
+        visible.map { p ->
+            val detail = listOfNotNull(
+                t("Default").takeIf { p.streamForgePrimary },
+                t("PIN protected").takeIf { p.streamForgePinProtected },
+                t("Unavailable").takeIf { !p.enabled },
+            ).joinToString("  ·  ").ifEmpty { null }
+            app.tiviate.ui.player.Choice(
+                label = if (p.enabled) p.name else "${p.name} (${t("Inactive")})",
+                selected = p.id == activeId,
+                detail = detail,
+            ) {
+                if (!p.enabled) return@Choice
+                onDismiss()
+                if (p.id != activeId) onPick(p)
+            }
+        },
         tag = "playlist_picker", onDismiss = onDismiss,
     )
 }

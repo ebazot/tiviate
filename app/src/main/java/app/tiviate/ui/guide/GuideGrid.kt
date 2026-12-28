@@ -390,6 +390,7 @@ private fun ChannelCell(channel: ChannelEntity?, isPlaying: Boolean, showNumber:
             ),
         )
         app.tiviate.ui.player.ArchiveMark(channel)
+        app.tiviate.ui.player.BackupCountBadge(channel)
         if (isPlaying) PlayingBars()
     }
 }

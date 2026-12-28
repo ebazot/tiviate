@@ -291,9 +291,21 @@ fun PlayerScreen() {
                 if (playback.videoHeight > 0) "${playback.videoWidth} × ${playback.videoHeight}" else t("Automatic"),
             ) { pick("option_quality", PickerKind.QUALITY) },
             game?.takeIf { catchup == null }?.let { g -> OptionItem("option_this_game", t("This game"), g.title) { pick("option_this_game", PickerKind.THIS_GAME) } },
-            if (catchup == null && (settings.repeatsAsSources || settings.qualityCopiesAsOne || playlists.count { it.enabled } > 1)) OptionItem("option_sources", t("Sources"), sourceCount.takeIf { it > 1 }?.let { tf("Link %d / %d", vm.currentLine(), it) } ?: tf("Link %d", vm.currentLine())) {
-                pick("option_sources", PickerKind.SOURCES)
-            } else null,
+            run {
+                val hasSfBackups = ch != null && (ch.backupCount > 0 || ch.parsedBackups().isNotEmpty() || playback.activeStream != null) &&
+                    !graph.player.backupVisibility.value.equals("HIDDEN", ignoreCase = true)
+                val showMultiSource = catchup == null && (settings.repeatsAsSources || settings.qualityCopiesAsOne || playlists.count { it.enabled } > 1)
+                if (hasSfBackups || showMultiSource) {
+                    val active = playback.activeStream
+                    val sub = when {
+                        active != null -> if (active.isBackup) "Backup #${active.priority}" else t("Primary")
+                        ch != null && ch.backupCount > 0 -> "+${ch.backupCount}"
+                        sourceCount > 1 -> tf("Link %d / %d", vm.currentLine(), sourceCount)
+                        else -> tf("Link %d", vm.currentLine())
+                    }
+                    OptionItem("option_sources", t("Sources"), sub) { pick("option_sources", PickerKind.SOURCES) }
+                } else null
+            },
             OptionItem("option_stats", t("Stats"), if (showStats) t("On") else t("Off")) { vm.lastOptionTag = "option_stats"; vm.toggleStats() },
             OptionItem("option_sleep", t("Sleep timer"), sleepMinutes?.let { tf("%d min left", it) } ?: t("Off")) { pick("option_sleep", PickerKind.SLEEP) },
             OptionItem("option_screen_off", t("Screen off"), null) { vm.close(); screenOff = true },
@@ -618,14 +630,15 @@ fun PlayerScreen() {
                 style = androidx.compose.ui.text.TextStyle(color = Tokens.Danger, fontSize = Tokens.CaptionSize, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
             )
         }
+        val backupVisibility by graph.player.backupVisibility.collectAsStateWithLifecycle()
         // Watching a catch-up: with no overlay up, a catch-up looks exactly like live. A badge in the
         // corner opposite the REC one says which one it is.
         if (catchup != null && inFullscreen && settings.catchupBadge) { // GitHub #105 (Denio-7): it can be turned off
             androidx.tv.material3.Text(
                 // On a dark backing: grey text alone vanished on bright pictures (checked on screen).
-                t("Catch-up"), modifier = Modifier.align(Alignment.TopEnd).padding(28.dp)
-                    .background(Color.Black.copy(alpha = 0.6f), Tokens.SmallShape).padding(horizontal = 10.dp, vertical = 4.dp).testTag("catchup_badge"),
-                style = androidx.compose.ui.text.TextStyle(color = Tokens.Text, fontSize = Tokens.CaptionSize, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
+                "ARCHIVE", modifier = Modifier.align(Alignment.TopEnd).padding(28.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), Tokens.SmallShape).padding(horizontal = 10.dp, vertical = 4.dp).testTag("catchup_badge"),
+                style = androidx.compose.ui.text.TextStyle(color = Tokens.Cyan, fontSize = Tokens.CaptionSize, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
             )
         }
 
@@ -650,6 +663,7 @@ fun PlayerScreen() {
                         above = { SeekBar(engine, interactive = false, span = catchup?.let { it.startMs to it.stopMs }) },
                         catchup = catchup,
                         number = bannerPlace,
+                        backupVisibility = backupVisibility,
                     )
                 }
             }
@@ -1181,27 +1195,93 @@ internal fun PlayerPicker(o: Overlay.Picker, vm: PlayerViewModel, done: () -> Un
         }
         PickerKind.SOURCES -> {
             val ch = current
+            val visibility by graph.player.backupVisibility.collectAsStateWithLifecycle()
+            val sfVariants = produceState<Pair<app.tiviate.core.streamforge.StreamMeta?, List<app.tiviate.core.streamforge.BackupStream>>?>(
+                null, o, ch?.id, playback.channelKey,
+            ) {
+                value = ch?.let { graph.player.loadStreamForgeVariants(it) }
+            }
             val sources = produceState<List<PlaylistChannel>?>(null, o, playback.channelKey) {
                 value = ch?.let { vm.sources(it) }
             }
-            // Nothing until the links are looked up (closing here would shut the list before it opens).
-            sources.value?.let { list ->
+            val loadedSf = sfVariants.value
+            val hasSfOptions = loadedSf != null && !visibility.equals("HIDDEN", ignoreCase = true) &&
+                (loadedSf.second.isNotEmpty() || loadedSf.first != null || playback.activeStream != null)
+            if (hasSfOptions && ch != null) {
+                val (primaryMeta, backups) = loadedSf
+                val active = playback.activeStream
+                fun healthText(status: String?, latencyMs: Int?, saturated: Boolean): String? = when {
+                    saturated -> t("Busy")
+                    status.equals("OFFLINE", ignoreCase = true) -> t("Offline")
+                    status.equals("DEGRADED", ignoreCase = true) -> latencyMs?.takeIf { it > 0 }?.let { "${t("Degraded")} · ${it}ms" } ?: t("Degraded")
+                    status.equals("ONLINE", ignoreCase = true) -> latencyMs?.takeIf { it > 0 }?.let { "${t("Online")} · ${it}ms" } ?: t("Online")
+                    latencyMs != null && latencyMs > 0 -> "${latencyMs}ms"
+                    else -> null
+                }
+                fun fmtLabel(fmt: String?): String? = when (fmt?.uppercase()) {
+                    "HLS" -> "HLS"
+                    "MPEGTS", "TS" -> "TS"
+                    else -> fmt?.takeIf { it.isNotBlank() }
+                }
+                val primarySelected = active == null || !active.isBackup
+                val primaryProvider = primaryMeta?.provider?.takeIf { it.isNotBlank() }
+                val primaryTitle = listOfNotNull(t("Primary"), primaryProvider).joinToString(" · ")
+                val primaryDetail = listOfNotNull(
+                    primaryMeta?.name?.takeIf { it.isNotBlank() } ?: ch.name,
+                    fmtLabel(primaryMeta?.format),
+                    healthText(primaryMeta?.status, primaryMeta?.latencyMs, primaryMeta?.isSaturated == true),
+                ).joinToString("  ·  ")
+                val choices = buildList {
+                    add(
+                        Choice(primaryTitle, primarySelected, detail = primaryDetail) {
+                            graph.player.selectStreamForgeVariant(app.tiviate.core.streamforge.StreamFailoverState.KEY_PRIMARY)
+                            done()
+                        },
+                    )
+                    backups.sortedBy { it.priority }.forEach { b ->
+                        val isSelected = active != null && active.isBackup &&
+                            ((!active.activeId.isNullOrBlank() && active.activeId == b.id) || active.priority == b.priority)
+                        val title = listOfNotNull("Backup #${b.priority}", b.provider?.takeIf { it.isNotBlank() }).joinToString(" · ")
+                        val detail = listOfNotNull(
+                            b.name?.takeIf { it.isNotBlank() },
+                            fmtLabel(b.format),
+                            healthText(b.status, b.latencyMs, b.isSaturated),
+                        ).joinToString("  ·  ").ifEmpty { null }
+                        add(
+                            Choice(title, isSelected, detail = detail) {
+                                graph.player.selectStreamForgeVariant(b.id)
+                                done()
+                            },
+                        )
+                    }
+                }
                 ChoiceDialog(
-                    title = t("Sources"),
-                    // Discussion #167 (puxxi2003): "Link 1…4" alone said nothing; each source shows its name, playlist and the
-                    // size it played at (once played this session), as "Other versions" does.
-                    choices = list.mapIndexed { i, src ->
-                        val height = vm.seenHeights[src.channel.stableKey] ?: vm.seenHeights["${src.channel.playlistId}:${src.channel.stableKey}"]
-                        Choice(
-                            src.channel.name.ifBlank { tf("Link %d", i + 1) },
-                            // A bare key is the channel's own playlist playing: another playlist's same channel has the same key (Reddit).
-                            (src.channel.playlistId == current?.playlistId && playback.channelKey == src.channel.stableKey) || playback.channelKey == "${src.channel.playlistId}:${src.channel.stableKey}",
-                            detail = listOfNotNull(tf("Link %d", i + 1), src.playlist.name, height?.let(::resolutionLabel) ?: qualityLabel(src.channel.qualityRank)).joinToString("  ·  "),
-                        ) { vm.playSource(src); done() }
-                    },
+                    title = t("Stream sources"),
+                    choices = choices,
                     empty = t("This channel has only one link."),
-                    tag = "sources_dialog", onDismiss = { done() },
+                    tag = "sources_dialog",
+                    onDismiss = { done() },
                 )
+            } else {
+                // Nothing until the links are looked up (closing here would shut the list before it opens).
+                sources.value?.let { list ->
+                    ChoiceDialog(
+                        title = t("Sources"),
+                        // Discussion #167 (puxxi2003): "Link 1…4" alone said nothing; each source shows its name, playlist and the
+                        // size it played at (once played this session), as "Other versions" does.
+                        choices = list.mapIndexed { i, src ->
+                            val height = vm.seenHeights[src.channel.stableKey] ?: vm.seenHeights["${src.channel.playlistId}:${src.channel.stableKey}"]
+                            Choice(
+                                src.channel.name.ifBlank { tf("Link %d", i + 1) },
+                                // A bare key is the channel's own playlist playing: another playlist's same channel has the same key (Reddit).
+                                (src.channel.playlistId == current?.playlistId && playback.channelKey == src.channel.stableKey) || playback.channelKey == "${src.channel.playlistId}:${src.channel.stableKey}",
+                                detail = listOfNotNull(tf("Link %d", i + 1), src.playlist.name, height?.let(::resolutionLabel) ?: qualityLabel(src.channel.qualityRank)).joinToString("  ·  "),
+                            ) { vm.playSource(src); done() }
+                        },
+                        empty = t("This channel has only one link."),
+                        tag = "sources_dialog", onDismiss = { done() },
+                    )
+                }
             }
         }
         PickerKind.THIS_GAME -> {

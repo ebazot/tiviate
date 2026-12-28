@@ -19,7 +19,14 @@ import okhttp3.OkHttpClient
 import okio.buffer
 import okio.source
 
-data class PlaylistSyncResult(val channels: Int, val skipped: Int, val detectedEpgUrl: String?, val serverTimezone: String? = null)
+data class PlaylistSyncResult(
+    val channels: Int,
+    val skipped: Int,
+    val detectedEpgUrl: String?,
+    val serverTimezone: String? = null,
+    val notModified: Boolean = false,
+    val etag: String? = null,
+)
 
 /**
  * Downloads and parses a playlist straight into the database in batches. Rows are stamped with
@@ -41,6 +48,8 @@ class PlaylistSyncer(
     private val looseGuideMatch: suspend () -> Boolean = { false },
     private val guideIdOnly: suspend () -> Boolean = { false },
     private val stalker: app.tiviate.data.stalker.StalkerPortal = app.tiviate.data.stalker.StalkerPortal(http),
+    /** StreamForge 401/403 self-healing callback: syncs devices/me and returns true when caller should retry once. */
+    private val onAuthFailure: suspend (Long) -> Boolean = { false },
 ) {
 
     /**
@@ -53,7 +62,7 @@ class PlaylistSyncer(
         .build()
 
     suspend fun sync(playlistId: Long, onProgress: (Int) -> Unit = {}): PlaylistSyncResult = withContext(Dispatchers.IO) {
-        val playlist = db.playlists().get(playlistId) ?: throw SyncException("Playlist not found")
+        var playlist = db.playlists().get(playlistId) ?: throw SyncException("Playlist not found")
         val stamp = clock()
         // What to load: Live TV off (a films-only account) keeps no channels and asks for none.
         if (!playlist.loadLive) {
@@ -70,11 +79,16 @@ class PlaylistSyncer(
             writer.cleanName = { NameEditor.clean(it, prefixes, suffixes, plain) }
             writer.hideSeparators = plain
             if (skipHiddenGroups()) writer.skipGroups = db.organise().hiddenGroupNames(playlist.id).toHashSet()
-            val result = when (playlist.type) {
+            var result = when (playlist.type) {
                 PlaylistType.M3U_URL -> syncM3uUrl(playlist, writer, keepOneNumber)
+                PlaylistType.STREAMFORGE -> syncStreamForgePlaylist(playlist, writer, keepOneNumber)
                 PlaylistType.M3U_FILE -> openLocal(requireNotNull(playlist.url)).use { syncM3u(it, writer, keepOneNumber) }
                 PlaylistType.XTREAM -> syncXtream(playlist, writer)
                 PlaylistType.STALKER -> syncStalker(playlist, writer)
+            }
+            if (result.notModified) {
+                db.playlists().markNotModified(playlist.id, stamp)
+                return@withContext result.copy(channels = db.channels().count(playlist.id))
             }
             writer.flush()
             // Deleted while it loaded (GitHub #90: Delete no longer waits for a load that hangs): leave nothing behind.
@@ -86,7 +100,7 @@ class PlaylistSyncer(
             // and everything set up on them: keep what is stored and report it.
             if (writer.count == 0) throw SyncException("The provider sent no channels. Your channels were kept; try again later.")
             db.channels().deleteStale(playlist.id, keepStamp = stamp)
-            db.playlists().markSynced(playlist.id, stamp, result.detectedEpgUrl)
+            db.playlists().markSynced(playlist.id, stamp, result.detectedEpgUrl, result.etag)
             result.serverTimezone?.let { db.playlists().setServerTimezone(playlist.id, it) }
             EpgLinker(db, clock, looseGuideMatch(), guideIdOnly()).relink(playlist.id)
             result
@@ -100,6 +114,35 @@ class PlaylistSyncer(
     }
 
     /**
+     * StreamForge M3U8 playlist sync with `If-None-Match` (`304 Not Modified` skips reparsing) and
+     * automatic `401`/`403` token-rotation recovery via `GET /api/v1/devices/me`.
+     */
+    private suspend fun syncStreamForgePlaylist(p: PlaylistEntity, writer: ChannelWriter, keepOneNumber: Boolean): PlaylistSyncResult {
+        var current = p
+        for (attempt in 0..1) {
+            val url = current.url?.takeIf { it.isNotBlank() }
+                ?: throw SyncException("This StreamForge playlist is inactive")
+            try {
+                return when (val cond = slowHttp.getConditionalOrThrow(url, current.userAgent, current.playlistEtag, "Playlist")) {
+                    ConditionalResponse.NotModified -> PlaylistSyncResult(0, 0, current.detectedEpgUrl, notModified = true, etag = current.playlistEtag)
+                    is ConditionalResponse.Modified -> cond.response.use { res ->
+                        syncM3u(res.body.byteStream(), writer, keepOneNumber, single = current.name to url, forceStreamForge = true)
+                            .copy(etag = cond.etag)
+                    }
+                }
+            } catch (e: SyncException) {
+                if (attempt == 0 && (e.httpCode == 401 || e.httpCode == 403) && onAuthFailure(current.id)) {
+                    current = db.playlists().get(current.id) ?: throw e
+                    writer.restart()
+                    continue
+                }
+                throw e
+            }
+        }
+        throw SyncException("Playlist download failed")
+    }
+
+    /**
      * An M3U link. A panel's get.php link that times out or is refused (many panels answer get.php with a made-up status
      * such as HTTP 884, or take longer than any read timeout to build a big list) loads the same channels through the
      * panel's JSON API (player_api.php) with the login in the link: TiviMate and other players do the same.
@@ -108,9 +151,12 @@ class PlaylistSyncer(
         val url = requireNotNull(p.url)
         val panel = app.tiviate.core.xtream.xtreamCredentialsFromM3uUrl(url)
         return try {
-            slowHttp.getOrThrow(url, p.userAgent, "Playlist").use { syncM3u(it.body.byteStream(), writer, keepOneNumber, single = p.name to url) }
-                // An error page instead of a list (blocked get.php): the API may still answer.
-                .also { if (writer.count == 0 && panel != null) throw SyncException("Playlist download failed: no channels in the answer") }
+            when (val cond = slowHttp.getConditionalOrThrow(url, p.userAgent, p.playlistEtag, "Playlist")) {
+                ConditionalResponse.NotModified -> PlaylistSyncResult(0, 0, p.detectedEpgUrl, notModified = true, etag = p.playlistEtag)
+                is ConditionalResponse.Modified -> cond.response.use { res ->
+                    syncM3u(res.body.byteStream(), writer, keepOneNumber, single = p.name to url).copy(etag = cond.etag)
+                }.also { if (writer.count == 0 && panel != null) throw SyncException("Playlist download failed: no channels in the answer") }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -129,7 +175,13 @@ class PlaylistSyncer(
     }
 
     /** [single]: the playlist's name and link, for a link that turns out to be one stream (it becomes that one channel). */
-    private fun syncM3u(input: InputStream, writer: ChannelWriter, keepOneNumber: Boolean, single: Pair<String, String>? = null): PlaylistSyncResult {
+    private fun syncM3u(
+        input: InputStream,
+        writer: ChannelWriter,
+        keepOneNumber: Boolean,
+        single: Pair<String, String>? = null,
+        forceStreamForge: Boolean = false,
+    ): PlaylistSyncResult {
         val keys = StableKeyAssigner()
         var epgUrl: String? = null
         // With the setting on, a channel listed several times (multi-source) keeps one number — its
@@ -141,7 +193,18 @@ class PlaylistSyncer(
             onHeader = { header -> if (epgUrl == null) epgUrl = header.epgUrls.joinToString(",").ifEmpty { null } },
         ) { e ->
             val position = writer.count + 1
-            val key = keys.keyFor(null, e.tvgId, e.name, e.groupTitle)
+            // StreamForge channels with a stable channel ID use it as part of stableKey or tvgId-based key so
+            // token rotations & renames keep local favorites/history attached cleanly.
+            val key = if (forceStreamForge && !e.streamForgeChannelId.isNullOrBlank()) {
+                "sf:${e.streamForgeChannelId}"
+            } else {
+                keys.keyFor(null, e.tvgId, e.name, e.groupTitle)
+            }
+            val catchupType = if (forceStreamForge && e.catchupSource == null && (e.catchupDays ?: 0) > 0 && (e.catchup == null || e.catchup.equals("default", ignoreCase = true))) {
+                app.tiviate.core.catchup.Catchup.STREAMFORGE
+            } else {
+                e.catchup
+            }
             writer.add(
                 ChannelEntity(
                     playlistId = writer.playlistId,
@@ -159,13 +222,17 @@ class PlaylistSyncer(
                     epgRef = null,
                     logoFallback = null,
                     catchupDays = e.catchupDays,
-                    catchupType = e.catchup,
+                    catchupType = catchupType,
                     catchupSource = e.catchupSource,
                     drmScheme = e.drmScheme,
                     drmLicense = e.drmLicense,
                     manifestType = e.manifestType,
                     sortIndex = position,
                     syncStamp = writer.stamp,
+                    streamForgeChannelId = e.streamForgeChannelId,
+                    streamMetaJson = app.tiviate.core.streamforge.StreamForgeJson.encodeStreamMeta(e.streamMeta),
+                    backupsJson = app.tiviate.core.streamforge.StreamForgeJson.encodeBackups(e.backups),
+                    backupCount = e.backups.size,
                 ),
             )
         }
@@ -210,6 +277,9 @@ class PlaylistSyncer(
             found
         }
         if (!account.authorized) throw SyncException("Xtream login failed — check the server, username and password")
+        if (login == null && account.streamBackupsVersion != p.xtreamStreamBackupsVersion) {
+            kotlinx.coroutines.runBlocking { db.playlists().setXtreamStreamBackupsVersion(p.id, account.streamBackupsVersion) }
+        }
         val ext = XtreamUrls.preferredExtension(account.allowedFormats, p.preferHls)
 
         val categoryList = http.getOrThrow(XtreamUrls.api(creds, "get_live_categories"), p.userAgent, "Categories")
@@ -243,6 +313,17 @@ class PlaylistSyncer(
                 // several groups has one number: its rows are one channel, and later channels keep their numbers.
                 val position = loaded + 1
                 val before = writer.count
+                val metaJson = if (s.streamProvider != null || s.streamSourceName != null || s.streamFormat != null || s.streamStatus != null) {
+                    app.tiviate.core.streamforge.StreamForgeJson.encodeStreamMeta(
+                        app.tiviate.core.streamforge.StreamMeta(
+                            id = s.streamId.toString(),
+                            provider = s.streamProvider,
+                            name = s.streamSourceName,
+                            format = s.streamFormat?.uppercase(),
+                            status = s.streamStatus?.uppercase(),
+                        ),
+                    )
+                } else null
                 fun row(key: String, categoryId: String?, group: String?) = ChannelEntity(
                     playlistId = writer.playlistId,
                     stableKey = key,
@@ -262,6 +343,9 @@ class PlaylistSyncer(
                     sortIndex = ((categoryId?.let(rank::get) ?: categoryList.size) * band + position)
                         .coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                     syncStamp = writer.stamp,
+                    streamForgeChannelId = s.streamId.toString(),
+                    streamMetaJson = metaJson,
+                    backupCount = s.backupCount,
                 )
                 // Newer panels put a stream in several groups (category_ids). Its first known group keeps the key it
                 // always had ("x:<id>"), so favourites and history stay attached; each other group gets a row of its own

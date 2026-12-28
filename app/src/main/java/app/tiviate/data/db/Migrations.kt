@@ -176,5 +176,30 @@ object Migrations {
         }
     }
 
-    val ALL = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
+    /**
+     * v14: StreamForge device-paired playlists (keyed by stable streamForgeId), ETag conditional sync headers,
+     * primary StreamMeta & ordered BackupStream metadata per channel, and Xtream stream_backups capability.
+     */
+    val MIGRATION_13_14 = object : Migration(13, 14) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `streamForgeId` TEXT")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `streamForgeToken` TEXT")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `streamForgeOutputMode` TEXT")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `streamForgeBackupVisibility` TEXT")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `streamForgePinProtected` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `streamForgePrimary` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `streamForgeGuideUrl` TEXT")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `playlistEtag` TEXT")
+            db.execSQL("ALTER TABLE `playlist` ADD COLUMN `xtreamStreamBackupsVersion` INTEGER NOT NULL DEFAULT 0")
+
+            db.execSQL("ALTER TABLE `channel` ADD COLUMN `streamForgeChannelId` TEXT")
+            db.execSQL("ALTER TABLE `channel` ADD COLUMN `streamMetaJson` TEXT")
+            db.execSQL("ALTER TABLE `channel` ADD COLUMN `backupsJson` TEXT")
+            db.execSQL("ALTER TABLE `channel` ADD COLUMN `backupCount` INTEGER NOT NULL DEFAULT 0")
+
+            db.execSQL("ALTER TABLE `epg_source` ADD COLUMN `etag` TEXT")
+        }
+    }
+
+    val ALL = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14)
 }

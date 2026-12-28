@@ -510,7 +510,7 @@ private fun GuideScreenBody() {
                     onRadar = if (settings.showRadar && hasGuide && !kids) ({ side = SideNav.GRID; nav.push(Screen.Radar) }) else null,
                     onAssistant = if (!kids && settings.assistantShown) ({ side = SideNav.GRID; nav.push(Screen.Assistant) }) else null,
                     playlistName = playlist?.name,
-                    onPlaylists = if (playlists.count { it.enabled } > 1) ({ pickingPlaylist = true }) else null,
+                    onPlaylists = if (playlists.size > 1) ({ pickingPlaylist = true }) else null,
                     profileName = if (settings.profiles) activeProfile?.name ?: t("Profiles") else null,
                     onProfile = { graph.askProfile.value = true },
                     focusFirst = railStart,
@@ -524,6 +524,7 @@ private fun GuideScreenBody() {
                     app.tiviate.data.db.PlaylistType.M3U_FILE -> t("Local file")
                     app.tiviate.data.db.PlaylistType.XTREAM -> t("Xtream Codes")
                     app.tiviate.data.db.PlaylistType.STALKER -> t("Stalker portal")
+                    app.tiviate.data.db.PlaylistType.STREAMFORGE -> t("StreamForge")
                     null -> null
                 },
                 entries = remember(groups, playlists, playlist?.id, customGroups, settings.showAllChannels, settings.showFavoritesGroup, settings.showRecentGroup, settings.favoritesOnly, showCatchup, settings.allPlaylistsChannels, settings.playlistSections) {
@@ -705,10 +706,24 @@ private fun GuideScreenBody() {
         }
     }
     if (pickingPlaylist) {
+        val visible = playlists.filter { it.enabled || it.streamForgeId != null }
         app.tiviate.ui.player.ChoiceDialog(
             t("Playlists"),
-            playlists.filter { it.enabled }.map { p ->
-                app.tiviate.ui.player.Choice(p.name, p.id == playlist?.id) {
+            visible.map { p ->
+                val detail = listOfNotNull(
+                    t("Default").takeIf { p.streamForgePrimary },
+                    t("PIN protected").takeIf { p.streamForgePinProtected },
+                    t("Unavailable").takeIf { !p.enabled },
+                ).joinToString("  ·  ").ifEmpty { null }
+                app.tiviate.ui.player.Choice(
+                    label = if (p.enabled) p.name else "${p.name} (${t("Inactive")})",
+                    selected = p.id == playlist?.id,
+                    detail = detail,
+                ) {
+                    if (!p.enabled) {
+                        toast = t("This playlist is currently inactive")
+                        return@Choice
+                    }
                     pickingPlaylist = false
                     side = SideNav.GRID
                     if (p.id != playlist?.id) { browsing = null; vm.switchPlaylist(p.id) }
