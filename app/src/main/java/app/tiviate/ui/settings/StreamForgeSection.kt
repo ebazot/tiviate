@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,9 +25,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Text
+import app.tiviate.core.streamforge.StreamForgeUrls
 import app.tiviate.data.streamforge.StreamForgeConfig
 import app.tiviate.data.streamforge.StreamForgeSyncManager
 import app.tiviate.ui.LocalGraph
@@ -34,6 +38,7 @@ import app.tiviate.ui.LocalNavigator
 import app.tiviate.ui.Screen
 import app.tiviate.ui.components.ActionButton
 import app.tiviate.ui.components.ToggleRow
+import app.tiviate.ui.components.TvTextField
 import app.tiviate.ui.player.focusSoon
 import app.tiviate.ui.t
 import app.tiviate.ui.theme.Tokens
@@ -42,8 +47,9 @@ import java.util.Date
 import kotlinx.coroutines.launch
 
 /**
- * Settings → StreamForge: pairing status, Sync Now, Unpair Device, auto-update intervals for
- * device sync / playlist refresh / EPG refresh, and live sync timestamps & counts.
+ * Settings → StreamForge: configure StreamForge host URL (before or after pairing), pairing status,
+ * Sync Now, Unpair Device, auto-update intervals for device sync / playlist refresh / EPG refresh,
+ * and live sync timestamps & counts.
  */
 @Composable
 internal fun StreamForgeSettingsSection() {
@@ -55,6 +61,9 @@ internal fun StreamForgeSettingsSection() {
     val allPlaylists by graph.playlists.playlists.collectAsStateWithLifecycle(emptyList())
     val sfPlaylists = remember(allPlaylists) { allPlaylists.filter { it.streamForgeId != null } }
 
+    var hostInput by remember(cfg.serverUrl) { mutableStateOf(cfg.serverUrl) }
+    var savingHost by remember { mutableStateOf(false) }
+    var hostStatus by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
     var confirmUnpair by remember { mutableStateOf(false) }
     var syncNote by remember { mutableStateOf<String?>(null) }
     var statsTick by remember { mutableIntStateOf(0) }
@@ -70,55 +79,121 @@ internal fun StreamForgeSettingsSection() {
     if (confirmUnpair) {
         val first = remember { FocusRequester() }
         LaunchedEffect(Unit) { focusSoon(first) }
-        Column(
-            Modifier.fillMaxWidth().background(Tokens.Surface, Tokens.Shape).padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                t("Unpair this device from StreamForge?"),
-                style = TextStyle(color = Tokens.Text, fontSize = Tokens.HeadingSize, fontWeight = FontWeight.SemiBold),
-            )
-            Text(
-                t("The stored Device JWT will be cleared. You can pair again anytime with a new 6-digit code."),
-                style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.CaptionSize),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                ActionButton(
-                    t("Unpair"),
-                    onClick = {
-                        confirmUnpair = false
-                        scope.launch {
-                            graph.streamForgeSync.unpair()
-                            nav.replaceAll(Screen.StreamForgePairing)
-                        }
-                    },
-                    modifier = Modifier.focusRequester(first),
-                    primary = true,
-                    tag = "sf_confirm_unpair",
+        SectionColumn {
+            Column(
+                Modifier.fillMaxWidth().background(Tokens.Surface, Tokens.Shape).padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    t("Unpair this device from StreamForge?"),
+                    style = TextStyle(color = Tokens.Text, fontSize = Tokens.HeadingSize, fontWeight = FontWeight.SemiBold),
                 )
-                ActionButton(t("Cancel"), onClick = { confirmUnpair = false }, tag = "sf_cancel_unpair")
+                Text(
+                    t("The stored Device JWT will be cleared. You can pair again anytime with a new 6-digit code."),
+                    style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.CaptionSize),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ActionButton(
+                        t("Unpair"),
+                        onClick = {
+                            confirmUnpair = false
+                            scope.launch {
+                                graph.streamForgeSync.unpair()
+                                nav.replaceAll(Screen.StreamForgePairing)
+                            }
+                        },
+                        modifier = Modifier.focusRequester(first),
+                        primary = true,
+                        tag = "sf_confirm_unpair",
+                    )
+                    ActionButton(t("Cancel"), onClick = { confirmUnpair = false }, tag = "sf_cancel_unpair")
+                }
             }
         }
         return
     }
 
-    Column(Modifier.fillMaxWidth().testTag("settings_streamforge"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            t("Device Pairing"),
-            style = TextStyle(color = Tokens.Cyan, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold),
+    SectionColumn {
+        Heading(t("StreamForge Host"))
+        Caption(t("Enter your StreamForge server address (for example https://streamforge.example.com or http://192.168.1.50:3000)."))
+        TvTextField(
+            label = t("Host URL"),
+            value = hostInput,
+            onValueChange = {
+                hostInput = it
+                hostStatus = null
+            },
+            modifier = Modifier.fillMaxWidth(),
+            tag = "sf_settings_host",
+            hint = "https://streamforge.example.com",
+            keyboardType = KeyboardType.Uri,
+            imeAction = ImeAction.Done,
+            clearable = true,
         )
-        if (!cfg.isPaired) {
-            Text(
-                t("Not paired with a StreamForge server."),
-                style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.BodySize),
-            )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             ActionButton(
-                t("Pair with StreamForge"),
-                onClick = { nav.push(Screen.StreamForgePairing) },
-                primary = true,
-                tag = "sf_settings_pair",
-                icon = Icons.Rounded.Link,
+                if (savingHost) t("Saving…") else t("Save Host"),
+                onClick = {
+                    if (savingHost) return@ActionButton
+                    savingHost = true
+                    hostStatus = null
+                    scope.launch {
+                        when (val out = graph.streamForgeSync.updateServerHost(hostInput)) {
+                            is StreamForgeSyncManager.HostUpdateOutcome.SavedUnpaired -> {
+                                hostInput = out.serverUrl
+                                hostStatus = "${t("Host saved")}: ${out.serverUrl}" to false
+                            }
+                            is StreamForgeSyncManager.HostUpdateOutcome.UpdatedAndSynced -> {
+                                hostInput = out.serverUrl
+                                statsTick++
+                                hostStatus = "${t("Host updated & synced")}: ${out.serverUrl}" to false
+                            }
+                            is StreamForgeSyncManager.HostUpdateOutcome.UpdatedSyncFailed -> {
+                                hostInput = out.serverUrl
+                                hostStatus = "${t("Host saved, sync failed")}: ${out.message}" to true
+                            }
+                            is StreamForgeSyncManager.HostUpdateOutcome.InvalidHost -> {
+                                hostStatus = out.message to true
+                            }
+                            StreamForgeSyncManager.HostUpdateOutcome.Unpaired -> {
+                                nav.replaceAll(Screen.StreamForgePairing)
+                            }
+                        }
+                        savingHost = false
+                    }
+                },
+                primary = !cfg.isPaired || StreamForgeUrls.normalizeBaseUrl(hostInput) != cfg.serverUrl,
+                tag = "sf_save_host",
+                icon = Icons.Rounded.Save,
             )
+            if (!cfg.isPaired) {
+                ActionButton(
+                    t("Pair with StreamForge"),
+                    onClick = {
+                        scope.launch {
+                            if (hostInput.isNotBlank() && StreamForgeUrls.isValidBaseUrl(hostInput)) {
+                                graph.streamForgeStore.saveServerUrl(hostInput)
+                            }
+                            nav.push(Screen.StreamForgePairing)
+                        }
+                    },
+                    primary = true,
+                    tag = "sf_settings_pair",
+                    icon = Icons.Rounded.Link,
+                )
+            }
+        }
+        hostStatus?.let { (msg, isError) ->
+            Text(
+                msg,
+                modifier = Modifier.padding(horizontal = 4.dp).testTag("sf_host_status"),
+                style = TextStyle(color = if (isError) Tokens.Danger else Tokens.Cyan, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Medium),
+            )
+        }
+
+        Heading(t("Device Pairing"))
+        if (!cfg.isPaired) {
+            Caption(t("Not paired with a StreamForge server yet. Set your host above, then pair using a 6-digit code."))
         } else {
             Column(
                 Modifier.fillMaxWidth().background(Tokens.Surface, Tokens.Shape).padding(16.dp),
@@ -128,7 +203,7 @@ internal fun StreamForgeSettingsSection() {
                     t("Paired"),
                     style = TextStyle(color = Tokens.Live, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold),
                 )
-                Text("${t("Server")}: ${cfg.serverUrl}", style = TextStyle(color = Tokens.Text, fontSize = Tokens.BodySize))
+                Text("${t("Host")}: ${cfg.serverUrl}", style = TextStyle(color = Tokens.Text, fontSize = Tokens.BodySize))
                 Text("${t("Device")}: ${cfg.deviceName} (${cfg.deviceType})", style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.CaptionSize))
                 val activeCount = sfPlaylists.count { it.enabled && !it.streamForgeToken.isNullOrBlank() }
                 Text(
@@ -172,6 +247,12 @@ internal fun StreamForgeSettingsSection() {
                     icon = Icons.Rounded.Refresh,
                 )
                 ActionButton(
+                    t("Re-Pair"),
+                    onClick = { nav.push(Screen.StreamForgePairing) },
+                    tag = "sf_repair_device",
+                    icon = Icons.Rounded.Link,
+                )
+                ActionButton(
                     t("Unpair Device"),
                     onClick = { confirmUnpair = true },
                     tag = "sf_unpair_device",
@@ -179,11 +260,7 @@ internal fun StreamForgeSettingsSection() {
             }
         }
 
-        Text(
-            t("Auto-Updates"),
-            modifier = Modifier.padding(top = 8.dp),
-            style = TextStyle(color = Tokens.Cyan, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.Bold),
-        )
+        Heading(t("Auto-Updates"))
         ToggleRow(
             t("Zero-touch auto-updates"),
             cfg.autoUpdateEnabled,
@@ -201,47 +278,29 @@ internal fun StreamForgeSettingsSection() {
             },
             tag = "sf_playlist_on_launch",
         )
-        StreamForgeIntervalRow(
+        ValueRow(
             label = t("Device sync interval"),
             value = formatIntervalMinutes(cfg.deviceSyncIntervalMin),
             tag = "sf_device_interval",
-            onClick = {
-                val next = nextOption(StreamForgeConfig.DEVICE_SYNC_OPTIONS_MIN, cfg.deviceSyncIntervalMin)
-                scope.launch { graph.streamForgeStore.updateAutoUpdatePrefs(deviceSyncIntervalMin = next) }
-            },
-        )
-        StreamForgeIntervalRow(
+        ) {
+            val next = nextOption(StreamForgeConfig.DEVICE_SYNC_OPTIONS_MIN, cfg.deviceSyncIntervalMin)
+            scope.launch { graph.streamForgeStore.updateAutoUpdatePrefs(deviceSyncIntervalMin = next) }
+        }
+        ValueRow(
             label = t("Playlist refresh interval"),
             value = formatIntervalMinutes(cfg.playlistRefreshIntervalMin),
             tag = "sf_playlist_interval",
-            onClick = {
-                val next = nextOption(StreamForgeConfig.PLAYLIST_REFRESH_OPTIONS_MIN, cfg.playlistRefreshIntervalMin)
-                scope.launch { graph.streamForgeStore.updateAutoUpdatePrefs(playlistRefreshIntervalMin = next) }
-            },
-        )
-        StreamForgeIntervalRow(
+        ) {
+            val next = nextOption(StreamForgeConfig.PLAYLIST_REFRESH_OPTIONS_MIN, cfg.playlistRefreshIntervalMin)
+            scope.launch { graph.streamForgeStore.updateAutoUpdatePrefs(playlistRefreshIntervalMin = next) }
+        }
+        ValueRow(
             label = t("EPG refresh interval"),
             value = formatIntervalMinutes(cfg.epgRefreshIntervalMin),
             tag = "sf_epg_interval",
-            onClick = {
-                val next = nextOption(StreamForgeConfig.EPG_REFRESH_OPTIONS_MIN, cfg.epgRefreshIntervalMin)
-                scope.launch { graph.streamForgeStore.updateAutoUpdatePrefs(epgRefreshIntervalMin = next) }
-            },
-        )
-    }
-}
-
-@Composable
-private fun StreamForgeIntervalRow(label: String, value: String, tag: String, onClick: () -> Unit) {
-    app.tiviate.ui.components.FocusSurface(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth().testTag(tag),
-        container = Tokens.Surface,
-        scale = 1.02f,
-    ) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, style = TextStyle(color = Tokens.Text, fontSize = Tokens.BodySize))
-            Text(value, style = TextStyle(color = Tokens.Cyan, fontSize = Tokens.BodySize, fontWeight = FontWeight.SemiBold))
+        ) {
+            val next = nextOption(StreamForgeConfig.EPG_REFRESH_OPTIONS_MIN, cfg.epgRefreshIntervalMin)
+            scope.launch { graph.streamForgeStore.updateAutoUpdatePrefs(epgRefreshIntervalMin = next) }
         }
     }
 }

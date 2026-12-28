@@ -61,11 +61,11 @@ class StreamForgePairingManager(
 
     /** Begins (or restarts) pairing against [rawServerUrl]. */
     fun start(scope: CoroutineScope, rawServerUrl: String) {
-        val serverUrl = StreamForgeUrls.normalizeBaseUrl(rawServerUrl)
-        if (serverUrl.isBlank()) {
-            _state.value = State.Error("", "Enter a StreamForge server address")
+        if (!StreamForgeUrls.isValidBaseUrl(rawServerUrl)) {
+            _state.value = State.Error("", "Enter a valid StreamForge host (e.g. https://streamforge.example.com)")
             return
         }
+        val serverUrl = StreamForgeUrls.normalizeBaseUrl(rawServerUrl)
         cancel()
         confirmedGuard.set(false)
         activeJob = scope.launch {

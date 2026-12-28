@@ -331,6 +331,81 @@ class StreamForgeSyncManager(
         result
     }
 
+    sealed interface HostUpdateOutcome {
+        data class SavedUnpaired(val serverUrl: String) : HostUpdateOutcome
+        data class UpdatedAndSynced(val serverUrl: String) : HostUpdateOutcome
+        data class UpdatedSyncFailed(val serverUrl: String, val message: String) : HostUpdateOutcome
+        data class InvalidHost(val message: String) : HostUpdateOutcome
+        data object Unpaired : HostUpdateOutcome
+    }
+
+    /**
+     * Configures or updates the StreamForge server host (`BASE_URL`).
+     * - If unpaired, persists the normalized host so the pairing screen starts pre-filled.
+     * - If already paired and the host changed, rewrites stored playlist, channel, backup, and
+     *   auto-EPG origins atomically (preserving stable `playlist.id`, favorites, and history) and
+     *   runs a `devices/me` sync against the new host.
+     */
+    suspend fun updateServerHost(rawHost: String): HostUpdateOutcome = withContext(Dispatchers.IO) {
+        if (!StreamForgeUrls.isValidBaseUrl(rawHost)) {
+            return@withContext HostUpdateOutcome.InvalidHost("Enter a valid StreamForge host (e.g. https://streamforge.example.com)")
+        }
+        val newHost = StreamForgeUrls.normalizeBaseUrl(rawHost)
+        val cfg = store.current()
+        val oldHost = cfg.serverUrl
+        store.saveServerUrl(newHost)
+        if (!cfg.isPaired) {
+            return@withContext HostUpdateOutcome.SavedUnpaired(newHost)
+        }
+        if (!oldHost.equals(newHost, ignoreCase = true)) {
+            db.withTransaction {
+                val playlists = db.playlists().streamForgeAll()
+                for (pl in playlists) {
+                    val newUrl = pl.url?.let { StreamForgeUrls.replaceOrigin(it, oldHost, newHost) }
+                    val newEpg = pl.epgUrl?.let { StreamForgeUrls.replaceOrigin(it, oldHost, newHost) }
+                    val newDetectedEpg = pl.detectedEpgUrl?.let { StreamForgeUrls.replaceOrigin(it, oldHost, newHost) }
+                    val newGuide = pl.streamForgeGuideUrl?.let { StreamForgeUrls.replaceOrigin(it, oldHost, newHost) }
+                    db.playlists().update(
+                        pl.copy(
+                            url = newUrl,
+                            epgUrl = newEpg,
+                            detectedEpgUrl = newDetectedEpg,
+                            streamForgeGuideUrl = newGuide,
+                            playlistEtag = null,
+                        ),
+                    )
+                    val channels = db.channels().allInPlaylist(pl.id)
+                    for (ch in channels) {
+                        val rewrittenStream = StreamForgeUrls.replaceOrigin(ch.streamUrl, oldHost, newHost)
+                        val backups = ch.parsedBackups()
+                        val rewrittenBackups = if (backups.isEmpty()) ch.backupsJson else {
+                            StreamForgeJson.encodeBackups(
+                                backups.map { b -> b.copy(uri = StreamForgeUrls.replaceOrigin(b.uri, oldHost, newHost)) },
+                            )
+                        }
+                        if (rewrittenStream != ch.streamUrl || rewrittenBackups != ch.backupsJson) {
+                            db.channels().updateStreamUrlsBlocking(ch.id, rewrittenStream, rewrittenBackups)
+                        }
+                    }
+                    db.epg().autoSource(pl.id)?.let { src ->
+                        db.epg().updateSource(
+                            src.copy(
+                                url = StreamForgeUrls.replaceOrigin(src.url, oldHost, newHost),
+                                etag = null,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        when (val res = syncDevice(force = true, refreshAllContent = false, reason = "host_changed")) {
+            is DeviceSyncOutcome.Synced -> HostUpdateOutcome.UpdatedAndSynced(newHost)
+            is DeviceSyncOutcome.TransientFailure -> HostUpdateOutcome.UpdatedSyncFailed(newHost, res.message)
+            DeviceSyncOutcome.Unpaired -> HostUpdateOutcome.Unpaired
+            DeviceSyncOutcome.Skipped -> HostUpdateOutcome.UpdatedAndSynced(newHost)
+        }
+    }
+
     /** User-initiated Unpair Device: clears Device JWT (keeps hardwareFingerprint) and emits unpaired event. */
     suspend fun unpair() {
         store.clearPairing()

@@ -646,4 +646,98 @@ class StreamForgeIntegrationTest {
         val m = Migrations.ALL.firstOrNull { it.startVersion == 13 && it.endVersion == 14 }
         assertNotNull("MIGRATION_13_14 must be registered in Migrations.ALL", m)
     }
+
+    // ---- 7. Configuring / Updating StreamForge Host ----
+
+    @Test
+    fun updateServerHostSavesUnpairedAndRewritesUrlsWhenPaired() = runBlocking {
+        val sync = syncManager()
+
+        // Invalid host is rejected cleanly
+        val bad = sync.updateServerHost("   ")
+        assertTrue(bad is StreamForgeSyncManager.HostUpdateOutcome.InvalidHost)
+
+        // Configuring host before pairing saves normalized URL
+        val unpaired = sync.updateServerHost("192.168.1.50:3000/")
+        assertTrue(unpaired is StreamForgeSyncManager.HostUpdateOutcome.SavedUnpaired)
+        assertEquals("http://192.168.1.50:3000", store.current().serverUrl)
+
+        // When paired, changing host rewrites playlist, channel, backup, and EPG URLs while preserving Room ID & favorites
+        val newBase = baseUrl()
+        val oldBase = "http://192.168.1.50:3000"
+        store.savePairing(serverUrl = oldBase, deviceId = "dev_host", deviceJwt = "jwt_host", deviceName = "TV", pairedAtMs = nowMs)
+        val pid = db.playlists().insert(
+            PlaylistEntity(
+                name = "Sports",
+                type = PlaylistType.STREAMFORGE,
+                url = "$oldBase/get.php?token=tok_h",
+                epgUrl = "$oldBase/xmltv.php?token=tok_h",
+                streamForgeId = "vp_h",
+                streamForgeToken = "tok_h",
+            ),
+        )
+        db.channels().insertAll(
+            listOf(
+                sampleChannel(pid, "sf:ch_h", "ESPN", "$oldBase/live/tok_h/ch_h.m3u8", "ch_h").copy(
+                    backupsJson = app.tiviate.core.streamforge.StreamForgeJson.encodeBackups(
+                        listOf(
+                            app.tiviate.core.streamforge.BackupStream(
+                                priority = 1,
+                                id = "b_h",
+                                provider = "Beta",
+                                name = "Backup",
+                                format = "MPEGTS",
+                                status = "ONLINE",
+                                latencyMs = 90,
+                                uri = "$oldBase/live/tok_h/ch_h.ts?backup=b_h",
+                            ),
+                        ),
+                    ),
+                    backupCount = 1,
+                ),
+            ),
+        )
+        db.favorites().toggle(pid, "sf:ch_h", nowMs)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/api/v1/devices/me") {
+                    return MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "deviceId": "dev_host",
+                          "isPaired": true,
+                          "playlists": [
+                            {
+                              "id": "vp_h",
+                              "name": "Sports",
+                              "token": "tok_h",
+                              "isActive": true,
+                              "isPrimary": true,
+                              "displayOrder": 0,
+                              "outputMode": "PROXY",
+                              "backupVisibility": "FULL",
+                              "pinProtected": false,
+                              "playlistUrl": "$newBase/get.php?token=tok_h",
+                              "epgUrl": "$newBase/xmltv.php?token=tok_h"
+                            }
+                          ]
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+
+        val updated = sync.updateServerHost(newBase)
+        assertTrue("Expected UpdatedAndSynced, got $updated", updated is StreamForgeSyncManager.HostUpdateOutcome.UpdatedAndSynced)
+        assertEquals(newBase, store.current().serverUrl)
+        val plAfter = db.playlists().get(pid)!!
+        assertEquals("$newBase/get.php?token=tok_h", plAfter.url)
+        val chAfter = db.channels().byKey(pid, "sf:ch_h")!!
+        assertEquals("$newBase/live/tok_h/ch_h.m3u8", chAfter.streamUrl)
+        assertEquals("$newBase/live/tok_h/ch_h.ts?backup=b_h", chAfter.parsedBackups().single().uri)
+        assertTrue(db.favorites().isFavorite(pid, "sf:ch_h"))
+    }
 }

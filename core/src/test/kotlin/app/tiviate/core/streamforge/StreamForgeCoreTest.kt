@@ -348,4 +348,29 @@ class StreamForgeCoreTest {
         assertEquals("Live highlights", listings[0].description)
         assertTrue(listings[0].hasArchive)
     }
+
+    // ---- 7. Host Normalization, Validation & Origin Rewriting ----
+
+    @Test
+    fun hostNormalizationValidationAndOriginRewrite() {
+        assertEquals("https://sf.example.com", StreamForgeUrls.normalizeBaseUrl("sf.example.com/"))
+        assertEquals("https://sf.example.com:8443", StreamForgeUrls.normalizeBaseUrl("https://sf.example.com:8443/"))
+        assertEquals("http://192.168.1.50:3000", StreamForgeUrls.normalizeBaseUrl("192.168.1.50:3000/"))
+        assertEquals("http://localhost:3000", StreamForgeUrls.normalizeBaseUrl("localhost:3000"))
+        assertEquals("https://192.168.1.50:3000", StreamForgeUrls.normalizeBaseUrl("https://192.168.1.50:3000/"))
+
+        assertTrue(StreamForgeUrls.isValidBaseUrl("sf.example.com"))
+        assertTrue(StreamForgeUrls.isValidBaseUrl("http://192.168.1.50:3000"))
+        assertFalse(StreamForgeUrls.isValidBaseUrl(""))
+        assertFalse(StreamForgeUrls.isValidBaseUrl("https://bad host"))
+
+        assertEquals(
+            "https://new.example.com/live/tok/ch_1.m3u8?backup=b1",
+            StreamForgeUrls.replaceOrigin(
+                "http://192.168.1.50:3000/live/tok/ch_1.m3u8?backup=b1",
+                "http://192.168.1.50:3000",
+                "https://new.example.com/",
+            ),
+        )
+    }
 }

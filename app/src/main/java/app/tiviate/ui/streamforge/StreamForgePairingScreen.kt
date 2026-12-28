@@ -143,16 +143,20 @@ fun StreamForgePairingScreen() {
                 is StreamForgePairingManager.State.Error,
                 -> {
                     LaunchedEffect(Unit) { focusSoon(urlFocus) }
-                    Text(
-                        t("StreamForge server URL"),
-                        style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.CaptionSize, fontWeight = FontWeight.SemiBold),
-                    )
                     TvTextField(
+                        label = t("StreamForge host"),
                         value = serverInput,
                         onValueChange = { serverInput = it },
-                        label = "https://streamforge.example.com",
-                        modifier = Modifier.fillMaxWidth().focusRequester(urlFocus).testTag("sf_server_url"),
+                        modifier = Modifier.fillMaxWidth().focusRequester(urlFocus),
+                        tag = "sf_server_url",
+                        hint = "https://streamforge.example.com",
                         keyboardType = KeyboardType.Uri,
+                        imeAction = androidx.compose.ui.text.input.ImeAction.Done,
+                        clearable = true,
+                    )
+                    Text(
+                        t("Examples: https://streamforge.example.com or http://192.168.1.50:3000"),
+                        style = TextStyle(color = Tokens.TextSecondary, fontSize = Tokens.CaptionSize),
                     )
                     if (s is StreamForgePairingManager.State.Error) {
                         Text(

@@ -28,13 +28,45 @@ object StreamForgeUrls {
         val ext: String,
     )
 
+    private val PRIVATE_HOST_REGEX = Regex(
+        """^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+|[^/:]+\.local)(:\d+)?(/.*)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun normalizeBaseUrl(raw: String): String {
         var s = raw.trim()
         if (s.isEmpty()) return s
         if (!s.startsWith("http://", ignoreCase = true) && !s.startsWith("https://", ignoreCase = true)) {
-            s = "https://$s"
+            val scheme = if (PRIVATE_HOST_REGEX.matches(s)) "http://" else "https://"
+            s = "$scheme$s"
         }
         return s.trimEnd('/')
+    }
+
+    /** Returns true when [raw] normalizes to a valid http(s) origin with a non-empty host. */
+    fun isValidBaseUrl(raw: String): Boolean {
+        val norm = normalizeBaseUrl(raw)
+        if (norm.isBlank() || norm.any { it.isWhitespace() }) return false
+        val uri = runCatching { java.net.URI(norm) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+    }
+
+    /** Rewrites a StreamForge URL's scheme+authority from [oldBaseUrl] (or any origin) to [newBaseUrl]. */
+    fun replaceOrigin(url: String, oldBaseUrl: String, newBaseUrl: String): String {
+        val newNorm = normalizeBaseUrl(newBaseUrl)
+        if (newNorm.isBlank() || url.isBlank()) return url
+        val oldNorm = normalizeBaseUrl(oldBaseUrl)
+        if (oldNorm.isNotBlank() && url.startsWith(oldNorm, ignoreCase = true)) {
+            val rest = url.substring(oldNorm.length)
+            if (rest.isEmpty() || rest.startsWith("/") || rest.startsWith("?")) {
+                return newNorm + rest
+            }
+        }
+        val schemeEnd = url.indexOf("://")
+        if (schemeEnd < 0) return url
+        val pathStart = url.indexOf('/', schemeEnd + 3)
+        return if (pathStart < 0) newNorm else newNorm + url.substring(pathStart)
     }
 
     fun wsBaseUrl(httpBaseUrl: String): String {
