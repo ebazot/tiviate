@@ -1,0 +1,176 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-and-release:
+    name: Test, Build & Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Read app version
+        id: version
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib, re
+
+          text = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m = re.search(r'versionName\s*=\s*if\s*\(\s*play\s*\)\s*"[^"]+"\s*else\s*"([^"]+)"', text)
+          if not m:
+              m = re.search(r'versionName\s*=\s*"([^"]+)"', text)
+          if not m:
+              raise SystemExit("Could not find versionName in app/build.gradle.kts")
+          version = m.group(1).strip()
+          print(f"name={version}")
+          PY
+
+      - name: Run unit tests
+        run: ./gradlew :core:test :app:testDebugUnitTest --stacktrace
+
+      - name: Configure release signing
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > release-keystore.jks
+            printf 'storeFile=release-keystore.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+            echo "ephemeral=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::KEYSTORE_BASE64 secret is not configured; signing with a temporary CI keystore. Configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD for persistent update-compatible release signing."
+            keytool -genkeypair -v \
+              -keystore release-keystore.jks \
+              -storepass tiviate-ci-temp \
+              -keypass tiviate-ci-temp \
+              -alias tiviate-ci \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=Tiviate CI, O=Tiviate, C=US"
+            printf 'storeFile=release-keystore.jks\nstorePassword=tiviate-ci-temp\nkeyAlias=tiviate-ci\nkeyPassword=tiviate-ci-temp\n' > keystore.properties
+            echo "ephemeral=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release APK
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Prepare release artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/Tiviate-${VERSION}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/Tiviate.apk"
+          (cd dist && sha256sum "Tiviate-${VERSION}.apk" "Tiviate.apk" > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload APK build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tiviate-${{ steps.version.outputs.name }}-${{ github.run_number }}
+          path: |
+            dist/Tiviate-${{ steps.version.outputs.name }}.apk
+            dist/Tiviate.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Extract release notes
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERSION: ${{ steps.version.outputs.name }}
+          EPHEMERAL_SIGNING: ${{ steps.signing.outputs.ephemeral }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess
+
+          version = os.environ["VERSION"]
+          ephemeral = os.environ.get("EPHEMERAL_SIGNING") == "true"
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+          pattern = re.compile(rf"^##\s+{re.escape(version)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", re.MULTILINE | re.DOTALL)
+          match = pattern.search(changelog)
+          if match:
+              body = match.group(1).strip()
+          else:
+              log = subprocess.check_output(["git", "log", "-n", "10", "--pretty=format:- %s (%h)"], text=True)
+              body = f"### Changes\n{log}"
+
+          if ephemeral:
+              body += (
+                  "\n\n> [!WARNING]\n"
+                  "> This APK was signed with a temporary CI key because `KEYSTORE_BASE64` was not configured. "
+                  "Configure `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` in repository "
+                  "secrets so future updates can install over previous versions."
+              )
+
+          pathlib.Path("dist/release-notes.md").write_text(body + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${VERSION}"
+            git tag -f "${TAG}" "${GITHUB_SHA}"
+            git push -f origin "${TAG}"
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/Tiviate-${VERSION}.apk" \
+              "dist/Tiviate.apk" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "Tiviate ${TAG}" \
+              --notes-file dist/release-notes.md
+          else
+            gh release create "${TAG}" \
+              "dist/Tiviate-${VERSION}.apk" \
+              "dist/Tiviate.apk" \
+              "dist/SHA256SUMS.txt" \
+              --title "Tiviate ${TAG}" \
+              --notes-file dist/release-notes.md \
+              --target "${GITHUB_SHA}"
+          fi
+
+      - name: Clean up signing files
+        if: always()
+        run: rm -f release-keystore.jks keystore.properties
